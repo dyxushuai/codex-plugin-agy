@@ -239,7 +239,9 @@ test("codex-companion.mjs CLI executes setup, status, task, and transfer with fa
     const setupPayload = JSON.parse(setupRes.stdout);
     assert.equal(setupPayload.ready, true);
     assert.equal(setupPayload.reviewGateEnabled, true);
-    assert.equal(setupPayload.sandbox.sandbox, "danger-full-access");
+    assert.equal(setupPayload.sandboxMode, "danger-full-access");
+    assert.equal(setupPayload.writeSandbox.sandbox, "danger-full-access");
+    assert.ok(["read-only", "danger-full-access"].includes(setupPayload.sandbox.sandbox));
 
     const taskRes = spawnSync(
       process.execPath,
