@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { actionStatus, actionTask } from "../lib/actions.mjs";
-import { loadBrokerSession, sendBrokerShutdown, waitForBrokerEndpoint } from "../lib/broker-lifecycle.mjs";
+import { ensureBrokerSession, loadBrokerSession, saveBrokerSession, sendBrokerShutdown, waitForBrokerEndpoint } from "../lib/broker-lifecycle.mjs";
 import { captureTurn } from "../lib/codex-turn.mjs";
 import { runAppServerReview, runAppServerTurn } from "../lib/codex.mjs";
 import { buildSingleJobSnapshot, resolveCancelableJob, resolveResultJob } from "../lib/job-control.mjs";
@@ -65,9 +65,11 @@ test("captureTurn catches throwing progress handlers inside live notifications",
   );
 });
 
-test("waitForBrokerEndpoint bounds stalled connections that withhold EOF", { timeout: 15000 }, async () => {
+test("waitForBrokerEndpoint bounds stalled probes and preserves live slow broker session", { timeout: 15000 }, async () => {
   const dir = makeTempDir("agy-probe-stall-");
+  const ws = path.join(dir, "ws");
   const sockPath = path.join(dir, "stall.sock");
+  fs.mkdirSync(ws, { recursive: true });
   const serverSockets = new Set();
   const srv = net.createServer({ allowHalfOpen: true }, (sock) => {
     serverSockets.add(sock);
@@ -81,6 +83,20 @@ test("waitForBrokerEndpoint bounds stalled connections that withhold EOF", { tim
     const elapsed = Date.now() - started;
     assert.equal(ready, false);
     assert.ok(elapsed < 400, `probe took too long: ${elapsed}ms`);
+
+    await withEnv({ PLUGIN_DATA: path.join(dir, "pdata") }, async () => {
+      saveBrokerSession(ws, {
+        endpoint: `unix:${sockPath}`,
+        pidFile: path.join(dir, "broker.pid"),
+        logFile: path.join(dir, "broker.log"),
+        sessionDir: dir,
+        pid: process.pid
+      });
+      const res = await ensureBrokerSession(ws, { existingProbeTimeoutMs: 60 });
+      assert.equal(res, null);
+      assert.equal(fs.existsSync(sockPath), true);
+      assert.equal(loadBrokerSession(ws)?.endpoint, `unix:${sockPath}`);
+    });
   } finally {
     for (const sock of serverSockets) sock.destroy();
     await new Promise((resolve) => srv.close(resolve));
