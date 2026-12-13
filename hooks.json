@@ -1,0 +1,20 @@
+{
+  "codex-session": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hooks/session-start.mjs",
+        "timeout": 5
+      }
+    ]
+  },
+  "codex-stop-review-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hooks/stop-review-gate.mjs",
+        "timeout": 900
+      }
+    ]
+  }
+}

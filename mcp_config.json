@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "companion": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"],
+      "timeoutSeconds": 900,
+      "tools": {
+        "review": { "eager": true },
+        "adversarial_review": { "eager": true },
+        "rescue": { "eager": true },
+        "status": { "eager": true },
+        "result": { "eager": true },
+        "cancel": { "eager": true },
+        "setup": { "eager": true },
+        "transfer": { "eager": true }
+      }
+    }
+  }
+}
