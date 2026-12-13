@@ -5,7 +5,14 @@ import path from "node:path";
 import test from "node:test";
 
 import { parseArgs, splitRawArgumentString } from "../lib/args.mjs";
-import { createTempDir, ensurePrivateDir, migrateLegacyWorkspaceState, readJsonFile, verifyTrustedDir, writeJsonAtomic } from "../lib/fs.mjs";
+import {
+  createTempDir,
+  ensurePrivateDir,
+  readJsonFile,
+  verifyTrustedDir,
+  writeJsonAtomic
+} from "../lib/fs.mjs";
+import { LEGACY_MIGRATION_MARKER, migrateLegacyWorkspaceState, reconcileLegacyActiveJob } from "../lib/legacy-migration.mjs";
 import {
   probeBwrapSupport,
   readCodexConfigSandboxMode,
@@ -397,26 +404,73 @@ test("state paths reject symlinked roots on read/write and safely migrate truste
     assert.throws(() => resolveSessionContext(workspace), /non-directory state path/);
     assert.throws(() => ensurePrivateDir(path.join(holderDir, "state"), { verifyOwner: true }), /non-directory state path/);
 
-    // 2. Trusted legacy state migrates stopReviewGate + active jobs; symlinked legacy skips safely
+    // 2. Trusted legacy state migrates config, sanitizes sandboxMode, rebases logFile, preserves destination sessions,
+    //    writes .legacy-migrated last, reconciles active legacy workers, and rejects group/world-writable legacy entries.
     const targetParent = path.join(dir, "new-parent");
     const targetRoot = path.join(targetParent, "state");
-    const targetStateDir = path.join(targetRoot, "ws-hash");
-    const legacyParent = path.join(dir, "legacy-parent");
-    const legacyStateDir = path.join(legacyParent, "state", "ws-hash");
-    fs.mkdirSync(path.join(legacyStateDir, "jobs"), { recursive: true });
-    fs.writeFileSync(
+    const slugDir = "ws-hash";
+    const targetStateDir = path.join(targetRoot, slugDir);
+    const legacyParent = path.join(dir, "codex-plugin-agy");
+    const legacyStateDir = path.join(legacyParent, "state", slugDir);
+    fs.mkdirSync(path.join(legacyStateDir, "jobs"), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(legacyStateDir, "sessions"), { recursive: true, mode: 0o700 });
+    for (const d of [
+      legacyParent,
+      path.join(legacyParent, "state"),
+      legacyStateDir,
+      path.join(legacyStateDir, "jobs"),
+      path.join(legacyStateDir, "sessions")
+    ]) {
+      fs.chmodSync(d, 0o700);
+    }
+
+    const writeLegacyPrivate = (p, text) => {
+      fs.writeFileSync(p, text, { encoding: "utf8", mode: 0o600 });
+      fs.chmodSync(p, 0o600);
+    };
+
+    // Pre-populate newer destination session files to prove migration never overwrites them
+    fs.mkdirSync(path.join(targetStateDir, "sessions"), { recursive: true, mode: 0o700 });
+    writeLegacyPrivate(
+      path.join(targetStateDir, "active-session.json"),
+      JSON.stringify({ conversationId: "conv-resumed", transcriptPath: "/new/resumed.jsonl" })
+    );
+    writeLegacyPrivate(
+      path.join(targetStateDir, "sessions", "conv-resumed.json"),
+      JSON.stringify({ conversationId: "conv-resumed", transcriptPath: "/new/resumed.jsonl" })
+    );
+
+    writeLegacyPrivate(
       path.join(legacyStateDir, "state.json"),
       JSON.stringify({
         version: 1,
-        config: { stopReviewGate: true, sandboxMode: "workspace-write" },
-        jobs: [{ id: "active-legacy", status: "running" }]
-      }),
-      "utf8"
+        config: { stopReviewGate: true, sandboxMode: "bogus-mode" },
+        jobs: [
+          {
+            id: "active-legacy",
+            status: "running",
+            logFile: "/arbitrary/evil-path/outside.log"
+          }
+        ]
+      })
     );
-    fs.writeFileSync(
+    writeLegacyPrivate(
       path.join(legacyStateDir, "jobs", "active-legacy.json"),
-      JSON.stringify({ id: "active-legacy", status: "running", summary: "migrated" }),
-      "utf8"
+      JSON.stringify({
+        id: "active-legacy",
+        status: "running",
+        summary: "migrated",
+        logFile: path.join(legacyStateDir, "jobs", "active-legacy.log")
+      })
+    );
+    writeLegacyPrivate(path.join(legacyStateDir, "jobs", "active-legacy.log"), "legacy log line 1\n");
+    writeLegacyPrivate(
+      path.join(legacyStateDir, "active-session.json"),
+      JSON.stringify({ conversationId: "conv-resumed", transcriptPath: "/old/stale.jsonl" })
+    );
+    writeLegacyPrivate(
+      path.join(legacyStateDir, "sessions", "conv-resumed.json"),
+      JSON.stringify({ conversationId: "conv-resumed", transcriptPath: "/old/stale.jsonl" })
     );
 
     const migrated = migrateLegacyWorkspaceState({
@@ -427,13 +481,115 @@ test("state paths reject symlinked roots on read/write and safely migrate truste
       targetStateDir
     });
     assert.equal(migrated.migrated, true);
+    assert.equal(fs.existsSync(path.join(targetStateDir, LEGACY_MIGRATION_MARKER)), true);
+
     const copiedState = readJsonFile(path.join(targetStateDir, "state.json"));
     assert.equal(copiedState.config.stopReviewGate, true);
+    assert.equal(copiedState.config.sandboxMode, "auto");
     assert.equal(copiedState.jobs[0].id, "active-legacy");
-    assert.equal(readJsonFile(path.join(targetStateDir, "jobs", "active-legacy.json")).summary, "migrated");
+    assert.equal(copiedState.jobs[0].migratedFromLegacy, true);
+    assert.equal(copiedState.jobs[0].logFile, path.join(targetStateDir, "jobs", "active-legacy.log"));
+
+    const migratedJob = readJsonFile(path.join(targetStateDir, "jobs", "active-legacy.json"));
+    assert.equal(migratedJob.summary, "migrated");
+    assert.equal(migratedJob.logFile, path.join(targetStateDir, "jobs", "active-legacy.log"));
+
+    // Newer destination sessions survived migration untouched
+    assert.equal(readJsonFile(path.join(targetStateDir, "active-session.json")).transcriptPath, "/new/resumed.jsonl");
+    assert.equal(readJsonFile(path.join(targetStateDir, "sessions", "conv-resumed.json")).transcriptPath, "/new/resumed.jsonl");
+
+    // Active legacy worker completing in legacy dir reconciles to destination + updates log
+    writeLegacyPrivate(
+      path.join(legacyStateDir, "jobs", "active-legacy.json"),
+      JSON.stringify({
+        id: "active-legacy",
+        status: "completed",
+        summary: "done in legacy",
+        rendered: "Finished!\n",
+        logFile: path.join(legacyStateDir, "jobs", "active-legacy.log")
+      })
+    );
+    writeLegacyPrivate(path.join(legacyStateDir, "jobs", "active-legacy.log"), "legacy log line 1\nlegacy done\n");
+
+    const reconciled = reconcileLegacyActiveJob(targetStateDir, copiedState.jobs[0], { commit: true, tmpRoot: dir });
+    assert.equal(reconciled?.status, "completed");
+    assert.equal(reconciled?.migratedFromLegacy, undefined);
+    assert.equal(reconciled?.logFile, path.join(targetStateDir, "jobs", "active-legacy.log"));
+
+    // Migrated job and log remain usable after removing legacy directory
+    fs.rmSync(legacyParent, { recursive: true, force: true });
+    assert.equal(readJsonFile(path.join(targetStateDir, "jobs", "active-legacy.json")).rendered, "Finished!\n");
+    assert.match(fs.readFileSync(path.join(targetStateDir, "jobs", "active-legacy.log"), "utf8"), /legacy done/);
     if (process.platform !== "win32") {
       assert.equal(fs.statSync(targetParent).mode & 0o777, 0o700);
       assert.equal(fs.statSync(path.join(targetStateDir, "state.json")).mode & 0o777, 0o600);
+    }
+
+    // Group-writable legacy state.json (0664) MUST be rejected without migration
+    if (process.platform !== "win32") {
+      const gwLegacyParent = path.join(dir, "gw-legacy");
+      const gwLegacyStateDir = path.join(gwLegacyParent, "state", "ws-gw");
+      const gwTargetDir = path.join(dir, "gw-target", "state", "ws-gw");
+      fs.mkdirSync(gwLegacyStateDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(gwLegacyParent, 0o700);
+      fs.chmodSync(path.join(gwLegacyParent, "state"), 0o700);
+      fs.chmodSync(gwLegacyStateDir, 0o700);
+      fs.writeFileSync(
+        path.join(gwLegacyStateDir, "state.json"),
+        JSON.stringify({ version: 1, config: { stopReviewGate: true }, jobs: [] }),
+        "utf8"
+      );
+      fs.chmodSync(path.join(gwLegacyStateDir, "state.json"), 0o664);
+      let gwWarned = false;
+      const gwRes = migrateLegacyWorkspaceState({
+        legacyParent: gwLegacyParent,
+        legacyStateDir: gwLegacyStateDir,
+        targetParent: path.join(dir, "gw-target"),
+        targetStateRoot: path.join(dir, "gw-target", "state"),
+        targetStateDir: gwTargetDir,
+        onWarning: () => {
+          gwWarned = true;
+        }
+      });
+      assert.equal(gwRes.migrated, false);
+      assert.equal(gwRes.untrusted, true);
+      assert.equal(gwWarned, true);
+      assert.equal(fs.existsSync(path.join(gwTargetDir, LEGACY_MIGRATION_MARKER)), false);
+
+      // Destination write error propagates without writing completion marker, allowing clean retry
+      const errParent = path.join(dir, "err-legacy");
+      const errLegacyDir = path.join(errParent, "state", "ws-err");
+      const errTargetParent = path.join(dir, "err-target");
+      const errTargetDir = path.join(errTargetParent, "state", "ws-err");
+      fs.mkdirSync(path.join(errLegacyDir, "jobs"), { recursive: true, mode: 0o700 });
+      fs.chmodSync(errParent, 0o700);
+      fs.chmodSync(path.join(errParent, "state"), 0o700);
+      fs.chmodSync(errLegacyDir, 0o700);
+      fs.chmodSync(path.join(errLegacyDir, "jobs"), 0o700);
+      writeLegacyPrivate(path.join(errLegacyDir, "state.json"), JSON.stringify({ version: 1, config: { stopReviewGate: true }, jobs: [] }));
+      writeLegacyPrivate(path.join(errLegacyDir, "jobs", "j1.json"), JSON.stringify({ id: "j1", status: "completed" }));
+      fs.mkdirSync(path.join(errTargetDir, "state.json"), { recursive: true, mode: 0o700 });
+      assert.throws(() =>
+        migrateLegacyWorkspaceState({
+          legacyParent: errParent,
+          legacyStateDir: errLegacyDir,
+          targetParent: errTargetParent,
+          targetStateRoot: path.join(errTargetParent, "state"),
+          targetStateDir: errTargetDir
+        })
+      );
+      assert.equal(fs.existsSync(path.join(errTargetDir, LEGACY_MIGRATION_MARKER)), false);
+      fs.rmdirSync(path.join(errTargetDir, "state.json"));
+      const retried = migrateLegacyWorkspaceState({
+        legacyParent: errParent,
+        legacyStateDir: errLegacyDir,
+        targetParent: errTargetParent,
+        targetStateRoot: path.join(errTargetParent, "state"),
+        targetStateDir: errTargetDir
+      });
+      assert.equal(retried.migrated, true);
+      assert.equal(readJsonFile(path.join(errTargetDir, "state.json")).config.stopReviewGate, true);
+      assert.equal(fs.existsSync(path.join(errTargetDir, LEGACY_MIGRATION_MARKER)), true);
     }
 
     // Untrusted symlinked legacy parent is skipped with warning without throwing

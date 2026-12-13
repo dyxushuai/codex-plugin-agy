@@ -58,6 +58,7 @@ test("session-start hook records context and injects only when gate enabled or c
     const workspace = path.join(dir, "ws");
     fs.mkdirSync(workspace, { recursive: true });
 
+    const configOrderSeen = [];
     const quiet = evaluateSessionStart(
       {
         conversationId: "conv-start-1",
@@ -67,12 +68,17 @@ test("session-start hook records context and injects only when gate enabled or c
         artifactDirectoryPath: path.join(dir, "art")
       },
       {
-        getConfigImpl: () => ({ stopReviewGate: false }),
+        getConfigImpl: (ws) => {
+          configOrderSeen.push(resolveSessionContext(ws, { AGY_CODEX_SESSION_ID: "conv-start-1" })?.reason ?? "found");
+          return { stopReviewGate: false };
+        },
         getAvailabilityImpl: () => ({ available: true, detail: "ok" })
       }
     );
     assert.deepEqual(quiet, {});
+    assert.deepEqual(configOrderSeen, ["missing-session"]);
     assert.equal(resolveSessionContext(workspace)?.conversationId, "conv-start-1");
+    assert.equal(resolveSessionContext(workspace)?.transcriptPath, path.join(dir, "t.jsonl"));
 
     const gateOn = evaluateSessionStart(
       { conversationId: "conv-start-2", cwd: workspace },

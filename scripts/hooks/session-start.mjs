@@ -22,14 +22,14 @@ export function evaluateSessionStart(input = {}, options = {}) {
   const cwd = input.cwd || input.workspacePaths?.[0] || process.cwd();
   const workspaceRoot = resolveWorkspaceRoot(cwd);
 
+  const config = options.getConfigImpl ? options.getConfigImpl(workspaceRoot) : getConfig(workspaceRoot);
+
   recordSessionContext(workspaceRoot, {
     conversationId: input.conversationId ?? null,
     transcriptPath: input.transcriptPath ?? null,
     artifactDirectoryPath: input.artifactDirectoryPath ?? null,
     workspacePaths: input.workspacePaths ?? [cwd]
   });
-
-  const config = options.getConfigImpl ? options.getConfigImpl(workspaceRoot) : getConfig(workspaceRoot);
   const availability = options.getAvailabilityImpl
     ? options.getAvailabilityImpl(workspaceRoot)
     : getCodexAvailability(workspaceRoot);

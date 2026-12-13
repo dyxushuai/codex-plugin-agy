@@ -92,7 +92,7 @@ async function main() {
     }
   }
 
-  async function shutdown(server, { forceCloseSockets = false } = {}) {
+  async function shutdown(server, { forceCloseSockets = false, skipClearSession = false } = {}) {
     if (shuttingDown) {
       return;
     }
@@ -120,10 +120,12 @@ async function main() {
     if (pidFile && fs.existsSync(pidFile)) {
       fs.unlinkSync(pidFile);
     }
-    try {
-      await clearBrokerSessionIfMatching(cwd, endpoint);
-    } catch {
-      // Best-effort cleanup for matching broker session metadata.
+    if (!skipClearSession) {
+      try {
+        await clearBrokerSessionIfMatching(cwd, endpoint);
+      } catch {
+        // Best-effort cleanup for matching broker session metadata.
+      }
     }
   }
 
@@ -218,8 +220,13 @@ async function main() {
             send(socket, { id: message.id, result: { shutdown: false, deferred: true, reason: "busy" } });
             continue;
           }
+          try {
+            await clearBrokerSessionIfMatching(cwd, endpoint);
+          } catch {
+            // Best-effort cleanup before acknowledging shutdown.
+          }
           send(socket, { id: message.id, result: { shutdown: true, deferred: false } });
-          await shutdown(server);
+          await shutdown(server, { skipClearSession: true });
           process.exit(0);
         }
 
