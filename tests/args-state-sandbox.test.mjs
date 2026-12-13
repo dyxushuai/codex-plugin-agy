@@ -133,8 +133,13 @@ test("session-context.mjs records per-session and active-session metadata", () =
     const fromEnv = resolveSessionContext(workspace, { AGY_CODEX_SESSION_ID: "conv-1" });
     assert.equal(fromEnv?.transcriptPath, "/tmp/t1.jsonl");
 
-    const fallbackActive = resolveSessionContext(workspace, {});
-    assert.equal(fallbackActive?.conversationId, "conv-2");
+    // Known session ID with missing record MUST return null (never cross-leak conv-2)
+    assert.equal(resolveSessionContext(workspace, { AGY_CODEX_SESSION_ID: "missing-conv" }), null);
+
+    // Unknown session ID with multiple recent sessions MUST flag ambiguity
+    const ambiguous = resolveSessionContext(workspace, {});
+    assert.equal(ambiguous?.ambiguous, true);
+    assert.equal(ambiguous?.candidates?.length, 2);
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
@@ -182,12 +187,16 @@ test("sandbox.mjs probes bwrap, reads codex config.toml, and enforces fallback v
     fs.rmSync(codexDir, { recursive: true, force: true });
   }
 
-  // Priority: requested > env > configured > auto
+  const okBwrap = { supported: true, reason: "ok" };
+
+  // Priority when write: true and bwrap supported: requested > env > configured > auto
   assert.deepEqual(
     resolveSandboxPolicy({
       requested: "read-only",
       env: { AGY_CODEX_SANDBOX: "workspace-write" },
-      configured: "danger-full-access"
+      configured: "danger-full-access",
+      write: true,
+      bwrapProbe: okBwrap
     }),
     { sandbox: "read-only", source: "requested", warning: null }
   );
@@ -195,25 +204,58 @@ test("sandbox.mjs probes bwrap, reads codex config.toml, and enforces fallback v
     resolveSandboxPolicy({
       requested: "auto",
       env: { AGY_CODEX_SANDBOX: "workspace-write" },
-      configured: "danger-full-access"
+      configured: "danger-full-access",
+      write: true,
+      bwrapProbe: okBwrap
     }),
     { sandbox: "workspace-write", source: "env", warning: null }
   );
   assert.deepEqual(
     resolveSandboxPolicy({
       configured: "danger-full-access",
-      env: {}
+      env: {},
+      write: true,
+      bwrapProbe: okBwrap
     }),
     { sandbox: "danger-full-access", source: "config", warning: null }
   );
 
+  // Read-only ceiling when bwrap supported: configured/env write modes clamp to read-only; explicit requested refuses
+  const clampedConfig = resolveSandboxPolicy({
+    configured: "workspace-write",
+    env: {},
+    write: false,
+    bwrapProbe: okBwrap
+  });
+  assert.equal(clampedConfig.sandbox, "read-only");
+  assert.equal(clampedConfig.source, "read-only-ceiling");
+
+  const clampedEnv = resolveSandboxPolicy({
+    env: { AGY_CODEX_SANDBOX: "danger-full-access" },
+    write: false,
+    bwrapProbe: okBwrap
+  });
+  assert.equal(clampedEnv.sandbox, "read-only");
+  assert.equal(clampedEnv.source, "read-only-ceiling");
+
+  assert.throws(
+    () =>
+      resolveSandboxPolicy({
+        requested: "workspace-write",
+        env: {},
+        write: false,
+        bwrapProbe: okBwrap
+      }),
+    /Cannot elevate read-only operation/
+  );
+
   // Auto + bwrap supported
   assert.deepEqual(
-    resolveSandboxPolicy({ write: false, bwrapProbe: { supported: true, reason: "ok" }, env: {} }),
+    resolveSandboxPolicy({ write: false, bwrapProbe: okBwrap, env: {} }),
     { sandbox: "read-only", source: "default", warning: null }
   );
   assert.deepEqual(
-    resolveSandboxPolicy({ write: true, bwrapProbe: { supported: true, reason: "ok" }, env: {} }),
+    resolveSandboxPolicy({ write: true, bwrapProbe: okBwrap, env: {} }),
     { sandbox: "workspace-write", source: "default", warning: null }
   );
 
@@ -221,11 +263,24 @@ test("sandbox.mjs probes bwrap, reads codex config.toml, and enforces fallback v
   const inherited = resolveSandboxPolicy({
     bwrapProbe: { supported: false, reason: "Operation not permitted" },
     codexConfigMode: "danger-full-access",
-    env: {}
+    env: {},
+    write: false
   });
   assert.equal(inherited.sandbox, "danger-full-access");
   assert.equal(inherited.source, "codex-config-fallback");
   assert.match(inherited.warning, /Host blocks bwrap/);
+
+  // Explicit read-only on bwrap-blocked host refuses silent elevation
+  assert.throws(
+    () =>
+      resolveSandboxPolicy({
+        requested: "read-only",
+        bwrapProbe: { supported: false, reason: "Operation not permitted" },
+        codexConfigMode: "danger-full-access",
+        env: {}
+      }),
+    /\/codex:setup --sandbox danger-full-access/
+  );
 
   // Auto + bwrap blocked + no opt-in => explicit actionable error
   assert.throws(

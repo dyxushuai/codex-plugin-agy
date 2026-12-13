@@ -141,6 +141,18 @@ test("transcript.mjs extracts last AGY turn, mutating status, bounded transfer h
     });
     assert.equal(agyResolved.kind, "agy");
     assert.equal(agyResolved.path, fs.realpathSync(transcriptPath));
+
+    assert.throws(
+      () =>
+        resolveTransferSource(dir, {
+          sessionContext: {
+            ambiguous: true,
+            candidates: [{ conversationId: "conv-1" }, { conversationId: "conv-2" }]
+          },
+          claudeProjectsDir: claudeDir
+        }),
+      /Multiple Antigravity sessions exist.*--source/
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

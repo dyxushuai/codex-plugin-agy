@@ -6,10 +6,11 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { createTempDir } from "../lib/fs.mjs";
+import { interpolateTemplate } from "../lib/prompts.mjs";
 import { resolveSessionContext } from "../lib/session-context.mjs";
 import { setConfig } from "../lib/state.mjs";
 import { evaluateSessionStart } from "../scripts/hooks/session-start.mjs";
-import { evaluateStopReviewGate, parseStopReviewOutput } from "../scripts/hooks/stop-review-gate.mjs";
+import { buildStopGatePrompt, evaluateStopReviewGate, parseStopReviewOutput } from "../scripts/hooks/stop-review-gate.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -154,16 +155,30 @@ test("stop-review-gate hook fast-paths non-edit / continuation / disabled cases 
       "utf8"
     );
 
+    const capturedArgs = [];
     const allowOut = evaluateStopReviewGate(
       { cwd: workspace, terminationReason: "NO_TOOL_CALL", transcriptPath: mutTranscript, conversationId: "c1" },
       {
+        rootDir: ROOT_DIR,
         getConfigImpl: () => ({ stopReviewGate: true, sandboxMode: "danger-full-access" }),
         getAvailabilityImpl: () => ({ available: true }),
         resolveSandboxImpl: () => ({ sandbox: "danger-full-access", source: "config", warning: null }),
-        spawnSyncImpl: () => ({ status: 0, stdout: JSON.stringify({ rawOutput: "ALLOW: looks good" }), stderr: "", error: null })
+        spawnSyncImpl: (_cmd, args) => {
+          capturedArgs.push(...args);
+          return { status: 0, stdout: JSON.stringify({ rawOutput: "ALLOW: looks good" }), stderr: "", error: null };
+        }
       }
     );
     assert.deepEqual(allowOut, {});
+    assert.ok(capturedArgs.includes("--ephemeral"));
+    assert.ok(capturedArgs.includes("stop-gate"));
+    const realPrompt = buildStopGatePrompt(ROOT_DIR, {
+      userRequest: "Edit foo",
+      lastAssistantMessage: "Edited foo."
+    });
+    assert.match(realPrompt, /Edit foo/);
+    assert.match(realPrompt, /Edited foo\./);
+    assert.throws(() => interpolateTemplate("Hi {{MISSING_VAR}}", {}), /Unbound prompt template variable/);
 
     const blockOut = evaluateStopReviewGate(
       { cwd: workspace, terminationReason: "NO_TOOL_CALL", transcriptPath: mutTranscript, conversationId: "c1" },
