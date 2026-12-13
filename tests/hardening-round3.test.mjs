@@ -13,6 +13,7 @@ import { buildSingleJobSnapshot, resolveCancelableJob, resolveResultJob } from "
 import { executeTaskRun, findLatestResumableTaskJob, waitForSingleJobSnapshot } from "../lib/job-runner.mjs";
 import { validatePersistedState } from "../lib/legacy-migration.mjs";
 import { renderNativeReviewResult, renderReviewResult } from "../lib/render.mjs";
+import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
 import { runWithSessionContext } from "../lib/session-context.mjs";
 import { createJobFiles, listJobs, MAX_JOBS, resolveJobFile, resolveStateFile, saveState } from "../lib/state.mjs";
 import { evaluateStopReviewGate } from "../scripts/hooks/stop-review-gate.mjs";
@@ -164,6 +165,7 @@ test("timeoutMs:0 returns immediately, ephemeral tasks stay non-resumable, and t
   const dir = makeTempDir("agy-task-contract-");
   const binDir = path.join(dir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "bwrap"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   fs.writeFileSync(
     path.join(binDir, "codex"),
     `#!/usr/bin/env node
@@ -180,8 +182,15 @@ rl.on("line", (line) => {
     return send({ id: msg.id, result: { thread: { id: "th-ephemeral" }, sandbox: { type: map[msg.params.sandbox] || "readOnly" } } });
   }
   if (msg.method === "turn/start") {
+    const promptText = msg.params?.input?.[0]?.text || "";
     send({ id: msg.id, result: { turn: { id: "turn-fail", status: "inProgress" } } });
-    send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: "turn-fail", status: "failed", error: { message: "provider auth missing" } } } });
+    if (promptText.includes("ok-stderr")) {
+      process.stderr.write("diagnostic warning on stderr\\n");
+      send({ method: "item/completed", params: { threadId: msg.params.threadId, turnId: "turn-fail", item: { type: "agentMessage", phase: "final_answer", text: "all good" } } });
+      send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: "turn-fail", status: "completed" } } });
+    } else {
+      send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: "turn-fail", status: "failed", error: { message: "provider auth missing" } } } });
+    }
     return;
   }
   send({ id: msg.id, result: {} });
@@ -190,40 +199,54 @@ rl.on("line", (line) => {
   );
 
   const pdata = path.join(dir, "pdata");
+  resetBwrapProbeCache();
   try {
-    await withEnv({ PATH: `${binDir}:${process.env.PATH}`, PLUGIN_DATA: pdata }, async () => {
-      createJobFiles(dir, "active-zero-wait", { id: "active-zero-wait", kind: "task", jobClass: "task", status: "running", phase: "starting" });
-      const t0 = Date.now();
-      const snap = await waitForSingleJobSnapshot(dir, "active-zero-wait", { timeoutMs: 0 });
-      assert.equal(snap.waitTimedOut, true);
-      assert.equal(snap.timeoutMs, 0);
-      assert.ok(Date.now() - t0 < 200);
+    await withEnv(
+      {
+        PATH: `${binDir}:${process.env.PATH}`,
+        PLUGIN_DATA: pdata,
+        AGY_CODEX_SANDBOX: undefined,
+        CODEX_HOME: path.join(dir, "codex-home")
+      },
+      async () => {
+        createJobFiles(dir, "active-zero-wait", { id: "active-zero-wait", kind: "task", jobClass: "task", status: "running", phase: "starting" });
+        const t0 = Date.now();
+        const snap = await waitForSingleJobSnapshot(dir, "active-zero-wait", { timeoutMs: 0 });
+        assert.equal(snap.waitTimedOut, true);
+        assert.equal(snap.timeoutMs, 0);
+        assert.ok(Date.now() - t0 < 200);
 
-      assert.equal(
-        findLatestResumableTaskJob([{ id: "eph-1", jobClass: "task", kind: "task", resumable: false, threadId: "th-eph", status: "failed" }]),
-        null
-      );
+        assert.equal(
+          findLatestResumableTaskJob([{ id: "eph-1", jobClass: "task", kind: "task", resumable: false, threadId: "th-eph", status: "failed" }]),
+          null
+        );
 
-      const ephOutcome = await actionTask({ cwd: dir, prompt: "ephemeral check", ephemeral: true });
-      assert.equal(ephOutcome.exitStatus, 1);
-      assert.equal(ephOutcome.payload.errorMessage, "provider auth missing");
-      assert.equal(findLatestResumableTaskJob(listJobs(dir)), null);
+        const ephOutcome = await actionTask({ cwd: dir, prompt: "ephemeral check", ephemeral: true });
+        assert.equal(ephOutcome.exitStatus, 1);
+        assert.equal(ephOutcome.payload.errorMessage, "provider auth missing");
+        assert.equal(findLatestResumableTaskJob(listJobs(dir)), null);
 
-      const taskOutcome = await executeTaskRun({ cwd: dir, prompt: "run", ephemeral: true });
-      const decision = evaluateStopReviewGate(
-        { terminationReason: "NO_TOOL_CALL", cwd: dir },
-        {
-          rootDir: dir,
-          getConfigImpl: () => ({ stopReviewGate: true, sandboxMode: "auto" }),
-          getAvailabilityImpl: () => ({ available: true }),
-          resolveSandboxImpl: () => ({ sandbox: "read-only" }),
-          spawnSyncImpl: () => ({ status: taskOutcome.exitStatus, stdout: JSON.stringify(taskOutcome.payload), stderr: "" })
-        }
-      );
-      assert.equal(decision.decision, "continue");
-      assert.match(decision.reason, /provider auth missing/);
-    });
+        const taskOutcome = await executeTaskRun({ cwd: dir, prompt: "run", ephemeral: true });
+        const decision = evaluateStopReviewGate(
+          { terminationReason: "NO_TOOL_CALL", cwd: dir },
+          {
+            rootDir: dir,
+            getConfigImpl: () => ({ stopReviewGate: true, sandboxMode: "auto" }),
+            getAvailabilityImpl: () => ({ available: true }),
+            resolveSandboxImpl: () => ({ sandbox: "read-only" }),
+            spawnSyncImpl: () => ({ status: taskOutcome.exitStatus, stdout: JSON.stringify(taskOutcome.payload), stderr: "" })
+          }
+        );
+        assert.equal(decision.decision, "continue");
+        assert.match(decision.reason, /provider auth missing/);
+
+        const okTask = await executeTaskRun({ cwd: dir, prompt: "run ok-stderr", ephemeral: true });
+        assert.equal(okTask.exitStatus, 0);
+        assert.equal(okTask.payload.errorMessage, null);
+      }
+    );
   } finally {
+    resetBwrapProbeCache();
     await withEnv({ PLUGIN_DATA: pdata }, async () => {
       const s = loadBrokerSession(dir);
       if (s?.endpoint) await sendBrokerShutdown(s.endpoint).catch(() => {});
@@ -287,6 +310,16 @@ rl.on("line", (line) => {
       { reviewLabel: "Adversarial Review", targetLabel: "working tree", sandboxWarning: "bwrap unavailable fallback" }
     );
     assert.match(advRendered, /Note: bwrap unavailable fallback/);
+    const parseErrRendered = renderReviewResult(
+      { parsed: null, parseError: "bad json", rawOutput: "{" },
+      { reviewLabel: "Adversarial Review", targetLabel: "working tree", sandboxWarning: "bwrap unavailable fallback" }
+    );
+    assert.match(parseErrRendered, /Note: bwrap unavailable fallback/);
+    const shapeErrRendered = renderReviewResult(
+      { parsed: { wrong: true }, parseError: null, rawOutput: '{"wrong":true}' },
+      { reviewLabel: "Adversarial Review", targetLabel: "working tree", sandboxWarning: "bwrap unavailable fallback" }
+    );
+    assert.match(shapeErrRendered, /Note: bwrap unavailable fallback/);
   } finally {
     await withEnv({ PLUGIN_DATA: pdata }, async () => {
       const s = loadBrokerSession(dir);
