@@ -1,0 +1,14 @@
+{
+  "name": "codex-plugin-agy",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Native Antigravity plugin for OpenAI Codex",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "validate": "agy plugin validate . --strict --json"
+  }
+}
