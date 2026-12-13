@@ -211,7 +211,7 @@ test("actionCancel never kills foreground host process and verifies background w
   }
 });
 
-test("enqueueBackgroundJob persists before spawn, guards PID update, and excludes stop-gate from resume", () => {
+test("enqueueBackgroundJob persists before spawn, guards PID update, and excludes stop-gate from resume", async () => {
   const dir = createTempDir("agy-enqueue-");
   const prevPluginData = process.env.PLUGIN_DATA;
   process.env.PLUGIN_DATA = path.join(dir, "data");
@@ -231,7 +231,7 @@ test("enqueueBackgroundJob persists before spawn, guards PID update, and exclude
     };
     const request = { cwd: workspace, prompt: "Check order", jobId: job.id };
 
-    const enqueued = enqueueBackgroundJob(workspace, job, request, {
+    const enqueued = await enqueueBackgroundJob(workspace, job, request, {
       spawnImpl: () => {
         const stored = JSON.parse(fs.readFileSync(resolveJobFile(workspace, job.id), "utf8"));
         persistedBeforeSpawn = stored.status === "queued" && stored.request?.prompt === "Check order";
@@ -293,7 +293,7 @@ test("cancelled queued job cannot execute in actionRunWorker and raced spawn is 
     // Raced parent spawn after queued cancellation terminates verified child PID
     let killedPid = null;
     const job2 = { ...job, id: "task-q-cancel-2" };
-    enqueueBackgroundJob(workspace, job2, { ...request, jobId: job2.id }, {
+    await enqueueBackgroundJob(workspace, job2, { ...request, jobId: job2.id }, {
       spawnImpl: () => {
         upsertJob(workspace, { id: job2.id, status: "cancelled", phase: "cancelled" });
         return { pid: 77777, unref() {} };
@@ -586,7 +586,7 @@ test("dual-file progress, half-commit self-healing, spawn errors, and empty argv
 
     // 3. enqueueBackgroundJob index omits request payload and spawn catch preserves cancelled status
     const enqJob = { id: "enq-cancel-1", kind: "task", jobClass: "task", title: "T", workspaceRoot: workspace, summary: "s" };
-    assert.throws(
+    await assert.rejects(
       () =>
         enqueueBackgroundJob(workspace, enqJob, { cwd: workspace, prompt: "secret prompt", jobId: enqJob.id }, {
           spawnImpl: () => {

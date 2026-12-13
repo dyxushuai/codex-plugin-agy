@@ -81,7 +81,7 @@ test("overlapping MCP requests isolate job identity, transcript and detached wor
       async transfer({ cwd }) {
         await new Promise((resolve) => setImmediate(resolve));
         const job = createCompanionJob({ prefix: "task", kind: "task", title: "Check", workspaceRoot: cwd, jobClass: "task" });
-        enqueueBackgroundJob(cwd, job, {}, {
+        await enqueueBackgroundJob(cwd, job, {}, {
           spawnImpl(_command, args, options) {
             workers.push({ id: job.id, sessionId: options.env.AGY_CODEX_SESSION_ID, worker: args[1] });
             return { pid: 999991 };

@@ -97,7 +97,7 @@ if (args[0] === "app-server") {
     const wtTarget = resolveReviewTarget(repo1, { scope: "auto" });
     assert.equal(wtTarget.mode, "working-tree");
     const wtJobId = "rev-wt-persisted-1";
-    enqueueBackgroundJob(
+    await enqueueBackgroundJob(
       repo1,
       { id: wtJobId, kind: "review", jobClass: "review", title: "Codex Review", workspaceRoot: repo1, summary: "Review" },
       { cwd: repo1, base: null, scope: "auto", target: wtTarget, reviewName: "Review", jobId: wtJobId },
@@ -119,7 +119,7 @@ if (args[0] === "app-server") {
     const brTarget = resolveReviewTarget(repo2, { scope: "auto" });
     assert.equal(brTarget.mode, "branch");
     const brJobId = "rev-br-persisted-1";
-    enqueueBackgroundJob(
+    await enqueueBackgroundJob(
       repo2,
       { id: brJobId, kind: "adversarial-review", jobClass: "review", title: "Codex Adversarial Review", workspaceRoot: repo2, summary: "Adv" },
       { cwd: repo2, base: null, scope: "auto", target: brTarget, reviewName: "Adversarial Review", jobId: brJobId },
