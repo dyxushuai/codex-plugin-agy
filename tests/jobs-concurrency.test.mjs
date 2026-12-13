@@ -10,7 +10,7 @@ import { createTempDir } from "../lib/fs.mjs";
 import { enqueueBackgroundJob, findLatestResumableTaskJob } from "../lib/job-runner.mjs";
 import { runCommandChecked, verifyWorkerProcess } from "../lib/process.mjs";
 import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
-import { loadState, MAX_JOBS, resolveJobFile, resolveStateDir, upsertJob, withStateLock, writeJobFile } from "../lib/state.mjs";
+import { cancelQueuedJob, loadState, MAX_JOBS, readJobFile, resolveJobFile, resolveStateDir, upsertJob, withStateLock, writeJobFile } from "../lib/state.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -171,6 +171,19 @@ test("actionCancel never kills foreground host process and verifies background w
     fs.writeFileSync(shCmdFile, ["sh", "-c", "node /repo/scripts/codex-companion.mjs task-worker --job-id bg-job-2"].join("\0"));
     assert.equal(verifyWorkerProcess(4242, "bg-job-2", { platform: "linux", procCmdlinePath: shCmdFile }).verified, false);
 
+    // Reject duplicate --job-id, node -e, and -- passthrough
+    const dupJobFile = path.join(dir, "cmdline-dup");
+    fs.writeFileSync(dupJobFile, ["node", "/repo/scripts/codex-companion.mjs", "task-worker", "--job-id", "bg-job-2", "--job-id", "other-job"].join("\0"));
+    assert.equal(verifyWorkerProcess(4242, "bg-job-2", { platform: "linux", procCmdlinePath: dupJobFile }).verified, false);
+
+    const evalNodeFile = path.join(dir, "cmdline-eval");
+    fs.writeFileSync(evalNodeFile, ["node", "-e", "console.log(1)", "/repo/scripts/codex-companion.mjs", "task-worker", "--job-id", "bg-job-2"].join("\0"));
+    assert.equal(verifyWorkerProcess(4242, "bg-job-2", { platform: "linux", procCmdlinePath: evalNodeFile }).verified, false);
+
+    const passthroughFile = path.join(dir, "cmdline-pass");
+    fs.writeFileSync(passthroughFile, ["node", "/repo/scripts/codex-companion.mjs", "task-worker", "--", "--job-id", "bg-job-2"].join("\0"));
+    assert.equal(verifyWorkerProcess(4242, "bg-job-2", { platform: "linux", procCmdlinePath: passthroughFile }).verified, false);
+
     // Non-Linux (darwin and win32 both fail closed when alive)
     const darwinAlive = verifyWorkerProcess(4242, "bg-job-2", {
       platform: "darwin",
@@ -310,6 +323,34 @@ test("cancelled queued job cannot execute in actionRunWorker and raced spawn is 
       }
     });
     assert.equal(killedLatePid, 88888);
+
+    // Mismatched index (running) + file (queued) cannot be cancelled by cancelQueuedJob
+    const job4 = { ...job, id: "task-q-cancel-4" };
+    writeJobFile(workspace, job4.id, { ...job4, status: "queued", phase: "queued", request });
+    upsertJob(workspace, { ...job4, status: "running", phase: "starting" });
+    assert.equal(cancelQueuedJob(workspace, job4.id).transitioned, false);
+
+    // Job completing during interruptFn await preserves completed status and rejects cancellation
+    const job5 = { ...job, id: "task-q-cancel-5" };
+    writeJobFile(workspace, job5.id, { ...job5, status: "running", phase: "starting", workerPid: 11111, pid: 11111, threadId: "th-5", turnId: "turn-5", request });
+    upsertJob(workspace, { ...job5, status: "running", phase: "starting", workerPid: 11111, pid: 11111, threadId: "th-5", turnId: "turn-5" });
+    await assert.rejects(
+      () =>
+        actionCancel({
+          cwd: workspace,
+          jobId: job5.id,
+          interruptFn: async () => {
+            upsertJob(workspace, { id: job5.id, status: "completed", phase: "done", workerPid: null, pid: null });
+            writeJobFile(workspace, job5.id, { ...job5, status: "completed", phase: "done", rendered: "Real result\n" });
+            return { attempted: true, interrupted: false, detail: "turn already finished" };
+          },
+          verifyWorkerFn: () => ({ alive: false, verified: false }),
+          terminateFn: () => {}
+        }),
+      /already finished with status "completed"/
+    );
+    assert.equal(readJobFile(resolveJobFile(workspace, job5.id)).status, "completed");
+    assert.equal(readJobFile(resolveJobFile(workspace, job5.id)).rendered, "Real result\n");
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
@@ -353,17 +394,24 @@ test("state.mjs recovers concurrent dead stale locks and empty crash lockfiles s
     upsertJob(workspace, { id: "after-empty-lock", status: "completed" });
     assert.ok(loadState(workspace).jobs.some((j) => j.id === "after-empty-lock"));
 
-    // Live reclaim guard held by an active PID is NOT stolen even if old
-    const guardPath = `${lockPath}.reclaim.tok-dead-guard`;
+    // Live monotonic reclaim guard (gen0) held by an active PID is NOT stolen even if old
+    const guard0Path = `${lockPath}.reclaim.tok-dead-guard.gen0`;
     fs.writeFileSync(lockPath, JSON.stringify({ pid: 999997, createdAt: Date.now() - 60000, token: "dead-guard" }), "utf8");
-    fs.writeFileSync(guardPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() - 60000, token: "live-reclaimer" }), "utf8");
+    fs.writeFileSync(guard0Path, JSON.stringify({ pid: process.pid, createdAt: Date.now() - 60000, token: "live-reclaimer" }), "utf8");
     assert.throws(
       () => withStateLock(workspace, () => {}, { timeoutMs: 80, staleMs: 100 }),
       /Timed out waiting for state lock/
     );
-    assert.equal(fs.existsSync(guardPath), true);
-    fs.unlinkSync(guardPath);
-    fs.unlinkSync(lockPath);
+    assert.equal(fs.existsSync(guard0Path), true);
+
+    // Abandoned dead gen0 advances cleanly to gen1 without deleting gen0 mid-race, then sweeps after lock win
+    fs.writeFileSync(guard0Path, JSON.stringify({ pid: 999996, createdAt: Date.now() - 60000, token: "dead-reclaimer-0" }), "utf8");
+    let insideLock = false;
+    withStateLock(workspace, () => {
+      insideLock = true;
+    }, { timeoutMs: 300, staleMs: 50 });
+    assert.equal(insideLock, true);
+    assert.equal(fs.existsSync(guard0Path), false);
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;

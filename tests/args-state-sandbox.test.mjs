@@ -14,6 +14,7 @@ import {
 } from "../lib/sandbox.mjs";
 import { recordSessionContext, resolveSessionContext, getSessionId } from "../lib/session-context.mjs";
 import {
+  cancelQueuedJob,
   getConfig,
   listJobs,
   loadState,
@@ -25,6 +26,7 @@ import {
   upsertJob,
   writeJobFile
 } from "../lib/state.mjs";
+import { resolveTransferSource } from "../lib/transcript.mjs";
 
 test("parseArgs and splitRawArgumentString handle flags, inline values, aliases, quotes, and passthrough", () => {
   const tokens = splitRawArgumentString('--base main --focus "check auth \\"edge\\" cases" -- --raw');
@@ -154,7 +156,27 @@ test("session-context.mjs records per-session and active-session metadata", () =
     const corruptAmbiguous = resolveSessionContext(workspace, {});
     assert.equal(corruptAmbiguous?.ambiguous, true);
     assert.equal(corruptAmbiguous?.unreadableCount, 1);
+
+    // Corrupt explicitly selected session MUST return ambiguous and block ambient env fallback
+    const explicitCorrupt = resolveSessionContext(workspace, { AGY_CODEX_SESSION_ID: "conv-corrupt" });
+    assert.equal(explicitCorrupt?.ambiguous, true);
+    assert.equal(explicitCorrupt?.reason, "corrupt-session");
+    const prevAmbient = process.env.AGY_CODEX_TRANSCRIPT_PATH;
+    process.env.AGY_CODEX_TRANSCRIPT_PATH = "/tmp/unrelated-ambient.jsonl";
+    try {
+      assert.throws(
+        () => resolveTransferSource(workspace, { sessionContext: explicitCorrupt }),
+        /Cannot uniquely identify the current Antigravity session.*--source/
+      );
+    } finally {
+      if (prevAmbient === undefined) {
+        delete process.env.AGY_CODEX_TRANSCRIPT_PATH;
+      } else {
+        process.env.AGY_CODEX_TRANSCRIPT_PATH = prevAmbient;
+      }
+    }
     void conv1File;
+    void cancelQueuedJob;
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
