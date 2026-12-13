@@ -1,0 +1,147 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import { createTempDir } from "../lib/fs.mjs";
+import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "../lib/git.mjs";
+import { runCommandChecked } from "../lib/process.mjs";
+import {
+  extractAgyConversationForTransfer,
+  extractLastAgyTurn,
+  resolveTransferSource
+} from "../lib/transcript.mjs";
+
+function initTempGitRepo() {
+  const repoDir = createTempDir("agy-git-");
+  runCommandChecked("git", ["init", "-b", "main"], { cwd: repoDir });
+  runCommandChecked("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+  runCommandChecked("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+  fs.writeFileSync(path.join(repoDir, "README.md"), "hello\n", "utf8");
+  runCommandChecked("git", ["add", "README.md"], { cwd: repoDir });
+  runCommandChecked("git", ["commit", "-m", "init"], { cwd: repoDir });
+  return repoDir;
+}
+
+test("git.mjs resolves working-tree and branch review targets and collects inline vs self-collect context", () => {
+  const repoDir = initTempGitRepo();
+  try {
+    assert.equal(ensureGitRepository(repoDir), fs.realpathSync(repoDir));
+
+    runCommandChecked("git", ["checkout", "-b", "feat/demo"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "a.js"), "export const a = 1;\n", "utf8");
+    runCommandChecked("git", ["add", "a.js"], { cwd: repoDir });
+    runCommandChecked("git", ["commit", "-m", "add a"], { cwd: repoDir });
+
+    const cleanTarget = resolveReviewTarget(repoDir, { scope: "auto" });
+    assert.equal(cleanTarget.mode, "branch");
+    assert.equal(cleanTarget.baseRef, "main");
+
+    const branchCtx = collectReviewContext(repoDir, cleanTarget);
+    assert.equal(branchCtx.inputMode, "inline-diff");
+    assert.deepEqual(branchCtx.changedFiles, ["a.js"]);
+
+    fs.writeFileSync(path.join(repoDir, "b.js"), "export const b = 2;\n", "utf8");
+    const dirtyTarget = resolveReviewTarget(repoDir, { scope: "auto" });
+    assert.equal(dirtyTarget.mode, "working-tree");
+
+    const wtCtx = collectReviewContext(repoDir, dirtyTarget, { maxInlineFiles: 0 });
+    assert.equal(wtCtx.inputMode, "self-collect");
+    assert.match(wtCtx.collectionGuidance, /lightweight summary/i);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("transcript.mjs extracts last AGY turn, mutating status, bounded transfer history, and source kind", () => {
+  const dir = createTempDir("agy-transcript-");
+  try {
+    const transcriptPath = path.join(dir, "transcript.jsonl");
+    const lines = [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        content:
+          "<USER_REQUEST>\nFix the login bug in app.mjs\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime: 2026-12-13\n</ADDITIONAL_METADATA>"
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        content: "Updating app.mjs now.",
+        tool_calls: [
+          { name: "edit_file", args: { Path: '"/repo/app.mjs"' } },
+          { name: "mcp_agy-dart_fast_apply_edits", args: { edits: [{ path: "/repo/auth.mjs" }] } }
+        ]
+      },
+      {
+        step_index: 2,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        content: "<USER_REQUEST>\nWhat is the current status?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"
+      },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        content: "Checking git status.",
+        tool_calls: [{ name: "read_file", args: { Path: "/repo/app.mjs" } }]
+      }
+    ];
+    fs.writeFileSync(transcriptPath, lines.map((entry) => JSON.stringify(entry)).join("\n") + "\n", "utf8");
+
+    const lastTurn = extractLastAgyTurn(transcriptPath);
+    assert.equal(lastTurn.userRequest, "What is the current status?");
+    assert.equal(lastTurn.lastAssistantMessage, "Checking git status.");
+    assert.deepEqual(lastTurn.toolNames, ["read_file"]);
+    assert.equal(lastTurn.hadMutatingTool, false);
+
+    // Append a mutating turn and re-check
+    const mutatingLines = [
+      ...lines,
+      {
+        step_index: 4,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        content: "<USER_REQUEST>\nApply the patch\n</USER_REQUEST>"
+      },
+      {
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        content: "Applied the patch.",
+        tool_calls: [{ name: "mcp_agy-dart_fast_apply_edits", args: { path: "/repo/lib.mjs" } }]
+      }
+    ];
+    const mutPath = path.join(dir, "mutating.jsonl");
+    fs.writeFileSync(mutPath, mutatingLines.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+    const mutTurn = extractLastAgyTurn(mutPath);
+    assert.equal(mutTurn.hadMutatingTool, true);
+    assert.deepEqual(mutTurn.toolNames, ["mcp_agy-dart_fast_apply_edits"]);
+
+    const transfer = extractAgyConversationForTransfer(mutPath, { maxChars: 350 });
+    assert.deepEqual(transfer.touchedFiles, ["/repo/app.mjs", "/repo/auth.mjs", "/repo/lib.mjs"]);
+    assert.ok(transfer.text.length <= 350);
+    assert.match(transfer.text, /Fix the login bug in app\.mjs/);
+    assert.equal(transfer.text.includes("ADDITIONAL_METADATA"), false);
+
+    // resolveTransferSource distinguishes claude vs agy
+    const claudeDir = path.join(dir, "claude-projects");
+    const claudeFile = path.join(claudeDir, "proj", "session.jsonl");
+    fs.mkdirSync(path.dirname(claudeFile), { recursive: true });
+    fs.writeFileSync(claudeFile, "{}\n", "utf8");
+
+    const claudeResolved = resolveTransferSource(dir, { source: claudeFile, claudeProjectsDir: claudeDir });
+    assert.equal(claudeResolved.kind, "claude");
+
+    const agyResolved = resolveTransferSource(dir, {
+      sessionContext: { transcriptPath },
+      claudeProjectsDir: claudeDir
+    });
+    assert.equal(agyResolved.kind, "agy");
+    assert.equal(agyResolved.path, fs.realpathSync(transcriptPath));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

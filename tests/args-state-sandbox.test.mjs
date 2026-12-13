@@ -1,0 +1,240 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import { parseArgs, splitRawArgumentString } from "../lib/args.mjs";
+import { createTempDir, readJsonFile, writeJsonAtomic } from "../lib/fs.mjs";
+import {
+  probeBwrapSupport,
+  readCodexConfigSandboxMode,
+  resetBwrapProbeCache,
+  resolveSandboxPolicy,
+  SANDBOX_MODES
+} from "../lib/sandbox.mjs";
+import { recordSessionContext, resolveSessionContext, getSessionId } from "../lib/session-context.mjs";
+import {
+  getConfig,
+  listJobs,
+  loadState,
+  MAX_JOBS,
+  resolveJobFile,
+  resolveJobLogFile,
+  resolveStateDir,
+  setConfig,
+  upsertJob,
+  writeJobFile
+} from "../lib/state.mjs";
+
+test("parseArgs and splitRawArgumentString handle flags, inline values, aliases, quotes, and passthrough", () => {
+  const tokens = splitRawArgumentString('--base main --focus "check auth \\"edge\\" cases" -- --raw');
+  assert.deepEqual(tokens, ["--base", "main", "--focus", 'check auth "edge" cases', "--", "--raw"]);
+
+  const parsed = parseArgs(["-m", "spark", "--sandbox=read-only", "--json", "-C", "/tmp/work", "--", "--literal"], {
+    valueOptions: ["model", "sandbox", "cwd"],
+    booleanOptions: ["json"],
+    aliasMap: { m: "model", C: "cwd" }
+  });
+  assert.deepEqual(parsed.options, {
+    model: "spark",
+    sandbox: "read-only",
+    json: true,
+    cwd: "/tmp/work"
+  });
+  assert.deepEqual(parsed.positionals, ["--literal"]);
+
+  assert.throws(() => parseArgs(["--model"], { valueOptions: ["model"] }), /Missing value for --model/);
+});
+
+test("writeJsonAtomic writes valid JSON without leaving temp files", () => {
+  const dir = createTempDir("agy-fs-");
+  try {
+    const target = path.join(dir, "nested", "data.json");
+    writeJsonAtomic(target, { a: 1 });
+    writeJsonAtomic(target, { a: 2, ok: true });
+    assert.deepEqual(readJsonFile(target), { a: 2, ok: true });
+    const leftover = fs.readdirSync(path.dirname(target)).filter((name) => name.endsWith(".tmp"));
+    assert.deepEqual(leftover, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("state.mjs uses PLUGIN_DATA, stores config, and prunes beyond MAX_JOBS", () => {
+  const dir = createTempDir("agy-state-");
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = path.join(dir, "plugin-data");
+
+  try {
+    const workspace = path.join(dir, "repo");
+    fs.mkdirSync(workspace, { recursive: true });
+    const stateDir = resolveStateDir(workspace);
+    assert.ok(stateDir.startsWith(path.join(process.env.PLUGIN_DATA, "state")));
+
+    const initial = loadState(workspace);
+    assert.deepEqual(initial.config, { stopReviewGate: false, sandboxMode: "auto" });
+
+    setConfig(workspace, "stopReviewGate", true);
+    setConfig(workspace, "sandboxMode", "danger-full-access");
+    assert.deepEqual(getConfig(workspace), { stopReviewGate: true, sandboxMode: "danger-full-access" });
+
+    for (let i = 0; i < MAX_JOBS + 5; i += 1) {
+      const id = `job-${String(i).padStart(3, "0")}`;
+      const logFile = resolveJobLogFile(workspace, id);
+      fs.writeFileSync(logFile, `log ${i}\n`, "utf8");
+      writeJobFile(workspace, id, { id });
+      upsertJob(workspace, {
+        id,
+        status: "completed",
+        logFile,
+        updatedAt: `2026-01-01T00:${String(i).padStart(2, "0")}:00.000Z`
+      });
+    }
+
+    const jobs = listJobs(workspace);
+    assert.equal(jobs.length, MAX_JOBS);
+    assert.equal(fs.existsSync(resolveJobFile(workspace, "job-000")), false);
+    assert.equal(fs.existsSync(resolveJobLogFile(workspace, "job-000")), false);
+  } finally {
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("session-context.mjs records per-session and active-session metadata", () => {
+  const dir = createTempDir("agy-sess-");
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = path.join(dir, "data");
+
+  try {
+    const workspace = path.join(dir, "ws");
+    fs.mkdirSync(workspace, { recursive: true });
+
+    recordSessionContext(workspace, {
+      conversationId: "conv-1",
+      transcriptPath: "/tmp/t1.jsonl",
+      artifactDirectoryPath: "/tmp/a1",
+      workspacePaths: [workspace]
+    });
+    recordSessionContext(workspace, {
+      conversationId: "conv-2",
+      transcriptPath: "/tmp/t2.jsonl",
+      artifactDirectoryPath: "/tmp/a2",
+      workspacePaths: [workspace]
+    });
+
+    assert.equal(getSessionId({ AGY_CODEX_SESSION_ID: "conv-1" }), "conv-1");
+    assert.equal(getSessionId({ CODEX_COMPANION_SESSION_ID: "legacy-id" }), "legacy-id");
+
+    const fromEnv = resolveSessionContext(workspace, { AGY_CODEX_SESSION_ID: "conv-1" });
+    assert.equal(fromEnv?.transcriptPath, "/tmp/t1.jsonl");
+
+    const fallbackActive = resolveSessionContext(workspace, {});
+    assert.equal(fallbackActive?.conversationId, "conv-2");
+  } finally {
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sandbox.mjs probes bwrap, reads codex config.toml, and enforces fallback vs explicit error", () => {
+  assert.deepEqual(SANDBOX_MODES, ["auto", "read-only", "workspace-write", "danger-full-access"]);
+  resetBwrapProbeCache();
+
+  assert.deepEqual(probeBwrapSupport({ platform: "darwin" }), { supported: true, reason: "non-linux" });
+  const failProbe = probeBwrapSupport({
+    platform: "linux",
+    runCommandImpl: () => ({ status: 1, stderr: "Operation not permitted", stdout: "", error: null })
+  });
+  assert.equal(failProbe.supported, false);
+  assert.match(failProbe.reason, /Operation not permitted/);
+
+  const okProbe = probeBwrapSupport({
+    platform: "linux",
+    runCommandImpl: () => ({ status: 0, stderr: "", stdout: "", error: null })
+  });
+  assert.deepEqual(okProbe, { supported: true, reason: "ok" });
+
+  const codexDir = createTempDir("agy-codex-home-");
+  try {
+    fs.writeFileSync(
+      path.join(codexDir, "config.toml"),
+      [
+        "# Top-level config",
+        'model = "gpt-5.3-codex"',
+        'sandbox_mode = "danger-full-access" # inherited',
+        "",
+        "[profiles.strict]",
+        'sandbox_mode = "read-only"'
+      ].join("\n"),
+      "utf8"
+    );
+    assert.equal(readCodexConfigSandboxMode(codexDir), "danger-full-access");
+  } finally {
+    fs.rmSync(codexDir, { recursive: true, force: true });
+  }
+
+  // Priority: requested > env > configured > auto
+  assert.deepEqual(
+    resolveSandboxPolicy({
+      requested: "read-only",
+      env: { AGY_CODEX_SANDBOX: "workspace-write" },
+      configured: "danger-full-access"
+    }),
+    { sandbox: "read-only", source: "requested", warning: null }
+  );
+  assert.deepEqual(
+    resolveSandboxPolicy({
+      requested: "auto",
+      env: { AGY_CODEX_SANDBOX: "workspace-write" },
+      configured: "danger-full-access"
+    }),
+    { sandbox: "workspace-write", source: "env", warning: null }
+  );
+  assert.deepEqual(
+    resolveSandboxPolicy({
+      configured: "danger-full-access",
+      env: {}
+    }),
+    { sandbox: "danger-full-access", source: "config", warning: null }
+  );
+
+  // Auto + bwrap supported
+  assert.deepEqual(
+    resolveSandboxPolicy({ write: false, bwrapProbe: { supported: true, reason: "ok" }, env: {} }),
+    { sandbox: "read-only", source: "default", warning: null }
+  );
+  assert.deepEqual(
+    resolveSandboxPolicy({ write: true, bwrapProbe: { supported: true, reason: "ok" }, env: {} }),
+    { sandbox: "workspace-write", source: "default", warning: null }
+  );
+
+  // Auto + bwrap blocked + ~/.codex/config.toml danger-full-access fallback
+  const inherited = resolveSandboxPolicy({
+    bwrapProbe: { supported: false, reason: "Operation not permitted" },
+    codexConfigMode: "danger-full-access",
+    env: {}
+  });
+  assert.equal(inherited.sandbox, "danger-full-access");
+  assert.equal(inherited.source, "codex-config-fallback");
+  assert.match(inherited.warning, /Host blocks bwrap/);
+
+  // Auto + bwrap blocked + no opt-in => explicit actionable error
+  assert.throws(
+    () =>
+      resolveSandboxPolicy({
+        bwrapProbe: { supported: false, reason: "Operation not permitted" },
+        codexConfigMode: null,
+        env: {}
+      }),
+    /\/codex:setup --sandbox danger-full-access/
+  );
+});

@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  captureTurn,
+  collectTouchedFiles,
+  describeCompletedItem,
+  describeStartedItem,
+  extractReasoningSections
+} from "../lib/codex-turn.mjs";
+import { parseStructuredOutput, SERVICE_NAME } from "../lib/codex.mjs";
+import {
+  renderCancelReport,
+  renderNativeReviewResult,
+  renderReviewResult,
+  renderSetupReport,
+  renderStatusReport,
+  renderStoredJobResult,
+  renderTransferResult
+} from "../lib/render.mjs";
+
+test("codex-turn.mjs captures buffered notifications, touched files, and reasoning summaries", async () => {
+  assert.equal(SERVICE_NAME, "antigravity_codex_plugin");
+
+  const progressEvents = [];
+  const fakeClient = {
+    notificationHandler: null,
+    setNotificationHandler(fn) {
+      this.notificationHandler = fn;
+    }
+  };
+
+  const turnState = await captureTurn(
+    fakeClient,
+    "thread-1",
+    async () => {
+      // Simulate notification arriving before startRequest resolves (buffered)
+      fakeClient.notificationHandler({
+        method: "turn/started",
+        params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } }
+      });
+      fakeClient.notificationHandler({
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: { type: "reasoning", summary: [{ text: "Checked sandbox flags" }] }
+        }
+      });
+      fakeClient.notificationHandler({
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: { type: "fileChange", status: "completed", changes: [{ path: "lib/foo.mjs" }] }
+        }
+      });
+      fakeClient.notificationHandler({
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: { type: "agentMessage", phase: "final_answer", text: "Done!" }
+        }
+      });
+      fakeClient.notificationHandler({
+        method: "turn/completed",
+        params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed" } }
+      });
+      return { turn: { id: "turn-1", status: "inProgress" } };
+    },
+    { onProgress: (event) => progressEvents.push(event) }
+  );
+
+  assert.equal(turnState.turnId, "turn-1");
+  assert.equal(turnState.lastAgentMessage, "Done!");
+  assert.deepEqual(collectTouchedFiles(turnState.fileChanges), ["lib/foo.mjs"]);
+  assert.deepEqual(turnState.reasoningSummary, ["Checked sandbox flags"]);
+  assert.ok(progressEvents.length > 0);
+
+  assert.deepEqual(extractReasoningSections({ parts: [{ text: "Alpha" }, { summary: "Beta" }] }), ["Alpha", "Beta"]);
+  assert.equal(describeStartedItem(turnState, { type: "commandExecution", command: "npm test" }).phase, "verifying");
+  assert.equal(describeCompletedItem(turnState, { type: "exitedReviewMode" }).phase, "finalizing");
+});
+
+test("render.mjs formats setup sandbox warnings, adversarial findings, and Antigravity hints", () => {
+  const setupText = renderSetupReport({
+    ready: true,
+    node: { detail: "v20.11.0" },
+    npm: { detail: "10.0.0" },
+    codex: { detail: "codex 0.1.0" },
+    auth: { detail: "ChatGPT login active" },
+    sessionRuntime: { label: "direct startup" },
+    sandbox: { sandbox: "danger-full-access", source: "codex-config-fallback", warning: "Host blocks bwrap; inherited." },
+    reviewGateEnabled: true,
+    actionsTaken: [],
+    nextSteps: []
+  });
+  assert.match(setupText, /sandbox: danger-full-access \(codex-config-fallback\)/);
+  assert.match(setupText, /sandbox warning: Host blocks bwrap/);
+  assert.equal(/Claude/i.test(setupText), false);
+
+  const parsed = parseStructuredOutput(
+    JSON.stringify({
+      verdict: "needs-attention",
+      summary: "Found race condition.",
+      findings: [
+        { severity: "low", title: "Minor", body: "Low issue", file: "a.mjs", line_start: 2, line_end: 2 },
+        { severity: "critical", title: "Race", body: "Critical race", file: "b.mjs", line_start: 10, line_end: 15, recommendation: "Use atomic rename" }
+      ],
+      next_steps: ["Fix b.mjs"]
+    })
+  );
+  const reviewText = renderReviewResult(parsed, { reviewLabel: "Adversarial Review", targetLabel: "working tree diff" });
+  const criticalIdx = reviewText.indexOf("[critical]");
+  const lowIdx = reviewText.indexOf("[low]");
+  assert.ok(criticalIdx !== -1 && lowIdx !== -1 && criticalIdx < lowIdx);
+
+  const nativeText = renderNativeReviewResult({ status: 0, stdout: "LGTM", stderr: "" }, { reviewLabel: "Review", targetLabel: "main" });
+  assert.match(nativeText, /LGTM/);
+
+  const statusText = renderStatusReport({
+    sessionRuntime: { label: "direct startup" },
+    config: { stopReviewGate: true },
+    running: [{ id: "task-1", status: "running", kindLabel: "rescue", phase: "editing", elapsed: "2s", summary: "Fix" }],
+    latestFinished: null,
+    recent: [],
+    needsReview: true
+  });
+  assert.match(statusText, /\/codex:cancel task-1/);
+  assert.equal(/Claude/i.test(statusText), false);
+
+  const storedText = renderStoredJobResult({ id: "task-1", status: "completed", threadId: "th-1" }, { rendered: "Fixed.\n" });
+  assert.match(storedText, /codex resume th-1/);
+
+  const cancelText = renderCancelReport({ id: "task-1", title: "Codex Task" });
+  assert.match(cancelText, /\/codex:status/);
+
+  const transferText = renderTransferResult({
+    sourceKind: "agy",
+    threadId: "th-agy",
+    resumeCommand: "codex resume th-agy"
+  });
+  assert.match(transferText, /Antigravity session/);
+  assert.match(transferText, /codex resume th-agy/);
+});
