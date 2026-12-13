@@ -1,0 +1,325 @@
+#!/usr/bin/env node
+
+import fs from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+
+import {
+  actionAdversarialReview,
+  actionCancel,
+  actionResult,
+  actionReview,
+  actionSetup,
+  actionStatus,
+  actionTask,
+  actionTransfer
+} from "../lib/actions.mjs";
+import {
+  clearBrokerSession,
+  loadBrokerSession,
+  sendBrokerShutdown,
+  teardownBrokerSession
+} from "../lib/broker-lifecycle.mjs";
+import { terminateProcessTree } from "../lib/process.mjs";
+import { resolveWorkspaceRoot } from "../lib/workspace.mjs";
+
+const PLUGIN_MANIFEST = JSON.parse(
+  fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8")
+);
+
+export const MCP_TOOLS = [
+  {
+    name: "review",
+    description: "Run an independent Codex code review on working-tree changes or a branch diff.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string", description: "Working directory or repository path." },
+        base: { type: "string", description: "Base Git ref to diff against." },
+        scope: { type: "string", enum: ["auto", "working-tree", "branch"], description: "Review scope." },
+        model: { type: "string", description: "Optional Codex model override." },
+        sandbox: { type: "string", enum: ["auto", "read-only", "workspace-write", "danger-full-access"] },
+        background: { type: "boolean", description: "Run detached in the background and return a job ID." }
+      }
+    }
+  },
+  {
+    name: "adversarial_review",
+    description: "Run a skeptical adversarial Codex review producing structured findings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+        base: { type: "string" },
+        scope: { type: "string", enum: ["auto", "working-tree", "branch"] },
+        focusText: { type: "string", description: "Optional risk or area focus." },
+        model: { type: "string" },
+        sandbox: { type: "string", enum: ["auto", "read-only", "workspace-write", "danger-full-access"] },
+        background: { type: "boolean" }
+      }
+    }
+  },
+  {
+    name: "rescue",
+    description: "Delegate an investigation, diagnosis, or fix task to Codex.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+        prompt: { type: "string", description: "Task instructions for Codex." },
+        write: { type: "boolean", description: "Allow workspace edits instead of read-only mode." },
+        resume: { type: "boolean", description: "Resume the latest Codex task thread." },
+        fresh: { type: "boolean", description: "Force a new thread." },
+        model: { type: "string" },
+        effort: { type: "string", enum: ["none", "minimal", "low", "medium", "high", "xhigh"] },
+        sandbox: { type: "string", enum: ["auto", "read-only", "workspace-write", "danger-full-access"] },
+        background: { type: "boolean" }
+      }
+    }
+  },
+  {
+    name: "status",
+    description: "Check active and recent Codex jobs for this workspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+        jobId: { type: "string" },
+        all: { type: "boolean" },
+        wait: { type: "boolean" },
+        timeoutMs: { type: "number" },
+        pollIntervalMs: { type: "number" }
+      }
+    }
+  },
+  {
+    name: "result",
+    description: "Retrieve the stored output of a completed Codex job.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+        jobId: { type: "string" }
+      }
+    }
+  },
+  {
+    name: "cancel",
+    description: "Cancel an active Codex background job and interrupt its turn.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+        jobId: { type: "string" }
+      }
+    }
+  },
+  {
+    name: "setup",
+    description: "Inspect Codex readiness, sandbox policy, and configure the stop-time review gate.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+        enableReviewGate: { type: "boolean" },
+        disableReviewGate: { type: "boolean" },
+        sandboxMode: { type: "string", enum: ["auto", "read-only", "workspace-write", "danger-full-access"] }
+      }
+    }
+  },
+  {
+    name: "transfer",
+    description: "Transfer an Antigravity or Claude session transcript into a persistent Codex thread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+        source: { type: "string", description: "Optional path to a .jsonl transcript." }
+      }
+    }
+  }
+];
+
+function buildJsonRpcResponse(id, result) {
+  return { jsonrpc: "2.0", id, result };
+}
+
+function buildJsonRpcError(id, code, message, data) {
+  return {
+    jsonrpc: "2.0",
+    id,
+    error: data === undefined ? { code, message } : { code, message, data }
+  };
+}
+
+export function createMcpServer({
+  actions = {
+    review: actionReview,
+    adversarial_review: actionAdversarialReview,
+    rescue: actionTask,
+    status: actionStatus,
+    result: actionResult,
+    cancel: actionCancel,
+    setup: actionSetup,
+    transfer: actionTransfer
+  },
+  onWorkspaceTouched = null
+} = {}) {
+  async function dispatchToolCall(name, args = {}) {
+    const fn = actions[name];
+    if (!fn) {
+      return {
+        content: [{ type: "text", text: `Unknown tool: ${name}` }],
+        isError: true
+      };
+    }
+
+    const effectiveCwd = args?.cwd ? path.resolve(process.cwd(), String(args.cwd)) : process.cwd();
+    onWorkspaceTouched?.(resolveWorkspaceRoot(effectiveCwd));
+
+    try {
+      const outcome = await fn({ ...args, cwd: effectiveCwd });
+      return {
+        content: [{ type: "text", text: outcome.rendered ?? "" }],
+        structuredContent: outcome.payload,
+        isError: Boolean(outcome.exitStatus && outcome.exitStatus !== 0)
+      };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+        isError: true
+      };
+    }
+  }
+
+  async function handleMessage(message) {
+    if (!message || typeof message !== "object") {
+      return buildJsonRpcError(null, -32600, "Invalid Request");
+    }
+
+    const { id, method, params } = message;
+
+    if (id === undefined) {
+      // Notification (e.g. notifications/initialized, notifications/cancelled): no response.
+      return null;
+    }
+
+    switch (method) {
+      case "initialize":
+        return buildJsonRpcResponse(id, {
+          protocolVersion: params?.protocolVersion ?? "2024-11-05",
+          capabilities: { tools: {} },
+          serverInfo: {
+            name: "codex-plugin-agy",
+            version: PLUGIN_MANIFEST.version ?? "0.1.0"
+          }
+        });
+
+      case "ping":
+        return buildJsonRpcResponse(id, {});
+
+      case "tools/list":
+        return buildJsonRpcResponse(id, { tools: MCP_TOOLS });
+
+      case "tools/call": {
+        const toolName = params?.name;
+        if (typeof toolName !== "string" || !toolName) {
+          return buildJsonRpcError(id, -32602, "Missing tool name.");
+        }
+        const toolResult = await dispatchToolCall(toolName, params?.arguments ?? {});
+        return buildJsonRpcResponse(id, toolResult);
+      }
+
+      default:
+        return buildJsonRpcError(id, -32601, `Method not found: ${method}`);
+    }
+  }
+
+  return { handleMessage };
+}
+
+export async function shutdownTouchedWorkspaces(workspaces) {
+  for (const workspaceRoot of workspaces) {
+    const brokerSession = loadBrokerSession(workspaceRoot);
+    if (!brokerSession?.endpoint) {
+      continue;
+    }
+    await sendBrokerShutdown(brokerSession.endpoint).catch(() => {});
+    teardownBrokerSession({
+      endpoint: brokerSession.endpoint ?? null,
+      pidFile: brokerSession.pidFile ?? null,
+      logFile: brokerSession.logFile ?? null,
+      sessionDir: brokerSession.sessionDir ?? null,
+      pid: brokerSession.pid ?? null,
+      killProcess: terminateProcessTree
+    });
+    clearBrokerSession(workspaceRoot);
+  }
+}
+
+function writeMessage(msg) {
+  process.stdout.write(`${JSON.stringify(msg)}\n`);
+}
+
+function runStdioServer() {
+  const touchedWorkspaces = new Set();
+  const { handleMessage } = createMcpServer({
+    onWorkspaceTouched(workspaceRoot) {
+      if (workspaceRoot) {
+        touchedWorkspaces.add(workspaceRoot);
+      }
+    }
+  });
+
+  let shuttingDown = false;
+  let inFlight = Promise.resolve();
+
+  async function shutdownAndExit(code = 0) {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    await inFlight.catch(() => {});
+    await shutdownTouchedWorkspaces(touchedWorkspaces);
+    process.exit(code);
+  }
+
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      return;
+    }
+    inFlight = inFlight.then(async () => {
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (error) {
+        writeMessage(buildJsonRpcError(null, -32700, `Parse error: ${error.message}`));
+        return;
+      }
+      const response = await handleMessage(parsed);
+      if (response) {
+        writeMessage(response);
+      }
+    });
+  });
+
+  rl.on("close", () => {
+    void shutdownAndExit(0);
+  });
+
+  process.on("SIGTERM", () => {
+    void shutdownAndExit(0);
+  });
+
+  process.on("SIGINT", () => {
+    void shutdownAndExit(0);
+  });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  runStdioServer();
+}
