@@ -10,21 +10,20 @@ import { resolveWorkspaceRoot } from "../../lib/workspace.mjs";
 export function evaluatePreToolSession(input = {}) {
   const { conversationId, transcriptPath, workspacePaths, toolCall } = input;
   const args = toolCall?.args ?? {};
+  const hostSessionId = typeof conversationId === "string" ? conversationId.trim() : "";
   const overwrite = {};
-  if (conversationId) {
+  if (hostSessionId) {
     const cwd = input.cwd || workspacePaths?.[0] || process.cwd();
     try {
       const root = resolveWorkspaceRoot(cwd);
-      const previous = transcriptPath ? null : resolveSessionContext(root, { ...process.env, AGY_CODEX_SESSION_ID: conversationId });
+      const previous = transcriptPath ? null : resolveSessionContext(root, { ...process.env, AGY_CODEX_SESSION_ID: hostSessionId });
       recordSessionContext(root, {
-        ...input, workspacePaths: workspacePaths ?? [cwd], transcriptPath: transcriptPath || previous?.transcriptPath
+        ...input, conversationId: hostSessionId, workspacePaths: workspacePaths ?? [cwd], transcriptPath: transcriptPath || previous?.transcriptPath
       });
     } catch (error) {
       process.stderr.write(`Failed to record session context: ${error.message}\n`);
     }
-    if (!Object.hasOwn(args, "sessionId")) {
-      overwrite.sessionId = conversationId;
-    }
+    overwrite.sessionId = hostSessionId;
   }
   if (toolCall?.name === "mcp_codex_companion_transfer" && transcriptPath &&
       !Object.hasOwn(args, "source") && !Object.hasOwn(args, "transcriptPath")) {

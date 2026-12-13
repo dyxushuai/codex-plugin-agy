@@ -14,7 +14,7 @@ import { getConfig } from "../../lib/state.mjs";
 import { extractLastAgyTurn } from "../../lib/transcript.mjs";
 import { resolveWorkspaceRoot } from "../../lib/workspace.mjs";
 
-const STOP_REVIEW_TIMEOUT_MS = 15 * 60 * 1000;
+export const STOP_REVIEW_TIMEOUT_MS = 14 * 60 * 1000;
 const HOOKS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT_DIR = path.resolve(HOOKS_DIR, "..", "..");
 
@@ -186,7 +186,7 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
     return {
       decision: "continue",
       reason:
-        "The stop-time Codex review task timed out after 15 minutes. Run /codex:review --wait manually or disable the gate."
+        `The stop-time Codex review task timed out after ${Math.round(STOP_REVIEW_TIMEOUT_MS / 60000)} minutes. Run /codex:review --wait manually or disable the gate.`
     };
   }
 

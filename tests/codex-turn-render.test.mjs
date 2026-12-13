@@ -38,7 +38,7 @@ test("codex-turn.mjs captures buffered notifications, touched files, and reasoni
       // Simulate notification arriving before startRequest resolves (buffered)
       fakeClient.notificationHandler({
         method: "thread/started",
-        params: { thread: { id: "sub-thread-1", name: "worker-alpha" } }
+        params: { thread: { id: "sub-thread-1", name: "worker-alpha", parentThreadId: "thread-1" } }
       });
       fakeClient.notificationHandler({
         method: "turn/started",

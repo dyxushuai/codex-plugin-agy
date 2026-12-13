@@ -173,6 +173,14 @@ function validateToolArguments(toolDef, rawArgs) {
       if (typeof val !== "string") {
         throw new Error(`Invalid argument "${key}" for tool "${toolDef.name}": expected string, got ${typeof val}.`);
       }
+      if (key === "sessionId") {
+        const trimmed = val.trim();
+        if (!trimmed) {
+          throw new Error(`Invalid argument "sessionId" for tool "${toolDef.name}": must be a non-empty string.`);
+        }
+        sanitized[key] = trimmed;
+        continue;
+      }
       if (Array.isArray(spec.enum) && !spec.enum.includes(val)) {
         throw new Error(
           `Invalid argument "${key}" for tool "${toolDef.name}": "${val}" must be one of ${spec.enum.join(", ")}.`

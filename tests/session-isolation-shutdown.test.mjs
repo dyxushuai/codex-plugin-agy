@@ -28,7 +28,7 @@ async function call(server, id, name, args) {
   return result;
 }
 
-test("registered PreToolUse hook runs through a symlink and merges only missing conversation arguments", (t) => {
+test("registered PreToolUse hook binds host conversationId unconditionally via symlink", (t) => {
   const cwd = workspace(t);
   const manifest = readJsonFile(new URL("../hooks.json", import.meta.url));
   const group = Object.values(manifest).flatMap((entry) => entry.PreToolUse ?? [])
@@ -54,8 +54,9 @@ test("registered PreToolUse hook runs through a symlink and merges only missing 
   assert.equal(resolveSessionContext(cwd, { AGY_CODEX_SESSION_ID: sessionId }).transcriptPath, transcriptPath);
   assert.deepEqual(invoke("transfer", {}, { cwd }), { decision: "allow", overwrite: { sessionId, transcriptPath } });
   assert.deepEqual(invoke("transfer", { source: "explicit.jsonl" }).overwrite, { sessionId });
-  assert.deepEqual(invoke("transfer", { sessionId: "other", transcriptPath: "other.jsonl" }).overwrite ?? {}, {});
-  assert.deepEqual(invoke("status", { sessionId: "other" }).overwrite ?? {}, {});
+  assert.deepEqual(invoke("transfer", { sessionId: "other", transcriptPath: "other.jsonl" }).overwrite, { sessionId });
+  assert.deepEqual(invoke("status", { sessionId: "other" }).overwrite, { sessionId });
+  assert.deepEqual(invoke("status", { sessionId: "   " }).overwrite, { sessionId });
   assert.deepEqual(invoke("review", {}, { conversationId: null }).overwrite ?? {}, {});
 });
 
