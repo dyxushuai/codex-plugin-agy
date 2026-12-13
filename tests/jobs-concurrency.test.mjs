@@ -352,6 +352,61 @@ test("cancelled queued job cannot execute in actionRunWorker and raced spawn is 
     );
     assert.equal(readJobFile(resolveJobFile(workspace, job5.id)).status, "completed");
     assert.equal(readJobFile(resolveJobFile(workspace, job5.id)).rendered, "Real result\n");
+
+    // Broker-backed background job refuses cancellation when turn/interrupt fails and never terminates worker
+    const brokerJobId = "bg-broker-cancel-1";
+    writeJobFile(workspace, brokerJobId, {
+      id: brokerJobId,
+      executionMode: "background",
+      transport: "broker",
+      status: "running",
+      phase: "starting",
+      workerPid: 22222,
+      pid: 22222,
+      threadId: "th-brk-1",
+      turnId: "turn-brk-1",
+      request: { ...request, jobId: brokerJobId }
+    });
+    upsertJob(workspace, {
+      id: brokerJobId,
+      executionMode: "background",
+      transport: "broker",
+      status: "running",
+      phase: "starting",
+      workerPid: 22222,
+      pid: 22222,
+      threadId: "th-brk-1",
+      turnId: "turn-brk-1"
+    });
+
+    let brokerWorkerKilled = false;
+    await assert.rejects(
+      () =>
+        actionCancel({
+          cwd: workspace,
+          jobId: brokerJobId,
+          interruptFn: async () => ({ attempted: true, interrupted: false, transport: "broker", detail: "busy" }),
+          verifyWorkerFn: () => ({ alive: true, verified: true }),
+          terminateFn: () => {
+            brokerWorkerKilled = true;
+          }
+        }),
+      /Cannot confirm cancellation for broker-backed job/
+    );
+    assert.equal(brokerWorkerKilled, false);
+    assert.equal(readJobFile(resolveJobFile(workspace, brokerJobId)).status, "running");
+
+    const brokerAck = await actionCancel({
+      cwd: workspace,
+      jobId: brokerJobId,
+      interruptFn: async () => ({ attempted: true, interrupted: true, transport: "broker" }),
+      verifyWorkerFn: () => ({ alive: true, verified: true }),
+      terminateFn: () => {
+        brokerWorkerKilled = true;
+      }
+    });
+    assert.equal(brokerAck.payload.status, "cancelled");
+    assert.equal(brokerWorkerKilled, true);
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;

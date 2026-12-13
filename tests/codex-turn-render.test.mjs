@@ -122,6 +122,68 @@ test("codex-turn.mjs captures buffered notifications, touched files, and reasoni
     () => captureTurn(eofClient, "thread-eof", async () => ({ turn: { id: "turn-eof", status: "inProgress" } })),
     /disconnected before turn completed/
   );
+
+  // Completed final_answer must still wait for authoritative turn/completed (>250ms) and reflect failed outcome
+  const delayedClient = {
+    notificationHandler: null,
+    setNotificationHandler(fn) {
+      this.notificationHandler = fn;
+    }
+  };
+  const delayedState = await captureTurn(delayedClient, "thread-delayed", async () => {
+    setTimeout(() => {
+      delayedClient.notificationHandler({
+        method: "item/completed",
+        params: {
+          threadId: "thread-delayed",
+          turnId: "turn-delayed",
+          item: { type: "agentMessage", phase: "final_answer", text: "Draft answer before failure" }
+        }
+      });
+    }, 10);
+    setTimeout(() => {
+      delayedClient.notificationHandler({
+        method: "turn/completed",
+        params: {
+          threadId: "thread-delayed",
+          turn: { id: "turn-delayed", status: "failed", error: { message: "Post-answer failure" } }
+        }
+      });
+    }, 360);
+    return { turn: { id: "turn-delayed", status: "inProgress" } };
+  });
+  assert.equal(delayedState.finalTurn.status, "failed");
+  assert.equal(delayedState.error.message, "Post-answer failure");
+
+  // Missing turn/completed rejects explicitly on timeout instead of synthesizing success
+  const timeoutClient = {
+    notificationHandler: null,
+    setNotificationHandler(fn) {
+      this.notificationHandler = fn;
+    }
+  };
+  await assert.rejects(
+    () =>
+      captureTurn(
+        timeoutClient,
+        "thread-timeout",
+        async () => {
+          setTimeout(() => {
+            timeoutClient.notificationHandler({
+              method: "item/completed",
+              params: {
+                threadId: "thread-timeout",
+                turnId: "turn-timeout",
+                item: { type: "agentMessage", phase: "final_answer", text: "Never completed" }
+              }
+            });
+          }, 10);
+          return { turn: { id: "turn-timeout", status: "inProgress" } };
+        },
+        { turnTimeoutMs: 120 }
+      ),
+    /Timed out waiting for Codex turn\/completed event/
+  );
 });
 
 test("render.mjs formats setup sandbox warnings, adversarial findings, and Antigravity hints", () => {

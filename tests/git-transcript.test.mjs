@@ -93,6 +93,34 @@ test("git.mjs resolves working-tree and branch review targets and collects inlin
     } finally {
       fs.rmSync(remoteRepo, { recursive: true, force: true });
     }
+
+    // Subdirectory cwd still detects repo-root untracked files and NUL-delimited non-ASCII filenames
+    const subRepo = initTempGitRepo();
+    try {
+      fs.mkdirSync(path.join(subRepo, "src"), { recursive: true });
+      fs.writeFileSync(path.join(subRepo, "src", "index.js"), "export const ok = 1;\n", "utf8");
+      runCommandChecked("git", ["add", "src/index.js"], { cwd: subRepo });
+      runCommandChecked("git", ["commit", "-m", "add src"], { cwd: subRepo });
+      runCommandChecked("git", ["checkout", "-b", "feat/unicode"], { cwd: subRepo });
+      fs.writeFileSync(path.join(subRepo, "分支文件.txt"), "branch unicode\n", "utf8");
+      runCommandChecked("git", ["add", "分支文件.txt"], { cwd: subRepo });
+      runCommandChecked("git", ["commit", "-m", "add unicode branch file"], { cwd: subRepo });
+
+      const branchOnlyTarget = resolveReviewTarget(path.join(subRepo, "src"), { scope: "auto" });
+      assert.equal(branchOnlyTarget.mode, "branch");
+      const unicodeBranchCtx = collectReviewContext(path.join(subRepo, "src"), branchOnlyTarget, { maxInlineFiles: 10 });
+      assert.deepEqual(unicodeBranchCtx.changedFiles, ["分支文件.txt"]);
+
+      fs.writeFileSync(path.join(subRepo, "文件.txt"), "root-level-non-ascii-content\n", "utf8");
+      const subTarget = resolveReviewTarget(path.join(subRepo, "src"), { scope: "auto" });
+      assert.equal(subTarget.mode, "working-tree");
+      const subCtx = collectReviewContext(path.join(subRepo, "src"), subTarget, { includeDiff: true });
+      assert.ok(subCtx.changedFiles.includes("文件.txt"));
+      assert.match(subCtx.content, /root-level-non-ascii-content/);
+      assert.equal(subCtx.content.includes("broken symlink or unreadable file"), false);
+    } finally {
+      fs.rmSync(subRepo, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
@@ -170,6 +198,44 @@ test("transcript.mjs extracts last AGY turn, mutating status, bounded transfer h
     assert.ok(transfer.text.length <= 350);
     assert.match(transfer.text, /Fix the login bug in app\.mjs/);
     assert.equal(transfer.text.includes("ADDITIONAL_METADATA"), false);
+
+    // Antigravity replacement tools count as mutating and record TargetFile in touchedFiles
+    const replacePath = path.join(dir, "replace.jsonl");
+    fs.writeFileSync(
+      replacePath,
+      [
+        { type: "USER_INPUT", content: "<USER_REQUEST>Update handler</USER_REQUEST>" },
+        {
+          type: "PLANNER_RESPONSE",
+          content: "Updated handler.",
+          tool_calls: [
+            { name: "replace_file_content", args: { TargetFile: "/repo/handler.mjs" } },
+            { name: "multi_replace_file_content", args: { TargetFile: "/repo/routes.mjs" } }
+          ]
+        }
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n") + "\n",
+      "utf8"
+    );
+    const replaceTurn = extractLastAgyTurn(replacePath);
+    assert.equal(replaceTurn.hadMutatingTool, true);
+    assert.deepEqual(replaceTurn.toolNames, ["replace_file_content", "multi_replace_file_content"]);
+    const replaceTransfer = extractAgyConversationForTransfer(replacePath);
+    assert.deepEqual(replaceTransfer.touchedFiles, ["/repo/handler.mjs", "/repo/routes.mjs"]);
+
+    // Empty, malformed, and unsupported .jsonl transcripts yield 0 turns and empty text
+    for (const [name, content] of [
+      ["empty.jsonl", ""],
+      ["malformed.jsonl", "{broken json\nstill broken\n"],
+      ["unsupported.jsonl", `${JSON.stringify({ kind: "unknown_event", text: "ignored" })}\n`]
+    ]) {
+      const badPath = path.join(dir, name);
+      fs.writeFileSync(badPath, content, "utf8");
+      const emptyTransfer = extractAgyConversationForTransfer(badPath);
+      assert.deepEqual(emptyTransfer.turns, []);
+      assert.equal(emptyTransfer.text, "");
+    }
 
     // resolveTransferSource distinguishes claude vs agy
     const claudeDir = path.join(dir, "claude-projects");

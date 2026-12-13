@@ -150,6 +150,36 @@ test("stop-review-gate hook fast-paths non-edit / continuation / disabled cases 
       {}
     );
 
+    const mutatingTools = ["edit_file", "replace_file_content", "multi_replace_file_content"];
+    for (const toolName of mutatingTools) {
+      const toolTranscript = path.join(dir, `mut-${toolName}.jsonl`);
+      fs.writeFileSync(
+        toolTranscript,
+        [
+          JSON.stringify({ type: "USER_INPUT", content: "<USER_REQUEST>Edit foo</USER_REQUEST>" }),
+          JSON.stringify({ type: "PLANNER_RESPONSE", content: "Edited foo.", tool_calls: [{ name: toolName }] })
+        ].join("\n") + "\n",
+        "utf8"
+      );
+
+      let spawnedCount = 0;
+      const out = evaluateStopReviewGate(
+        { cwd: workspace, terminationReason: "NO_TOOL_CALL", transcriptPath: toolTranscript, conversationId: "c1" },
+        {
+          rootDir: ROOT_DIR,
+          getConfigImpl: () => ({ stopReviewGate: true, sandboxMode: "danger-full-access" }),
+          getAvailabilityImpl: () => ({ available: true }),
+          resolveSandboxImpl: () => ({ sandbox: "danger-full-access", source: "config", warning: null }),
+          spawnSyncImpl: () => {
+            spawnedCount += 1;
+            return { status: 0, stdout: JSON.stringify({ rawOutput: "ALLOW: looks good" }), stderr: "", error: null };
+          }
+        }
+      );
+      assert.deepEqual(out, {});
+      assert.equal(spawnedCount, 1, `Expected stop gate to run for ${toolName}`);
+    }
+
     // Mutating transcript triggers codex-companion and handles ALLOW vs BLOCK vs error
     const mutTranscript = path.join(dir, "mut.jsonl");
     fs.writeFileSync(
