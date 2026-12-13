@@ -18,12 +18,19 @@ async function startWrite(t, { stallInit = false, signal = null, background = fa
   const dir = createTempDir("agy-mcp-abort-");
   const socketPath = path.join(dir, "broker.sock");
   const interrupts = [];
+  let resolveInitLine = null;
+  const initLineSeen = new Promise((resolve) => {
+    resolveInitLine = resolve;
+  });
   const broker = net.createServer((socket) => {
     socket.setTimeout(8000, () => socket.destroy());
     const rl = readline.createInterface({ input: socket });
     const send = (msg) => socket.write(JSON.stringify(msg) + "\n");
     rl.on("line", (line) => {
       const { id, method, params } = JSON.parse(line);
+      if (method === "initialize") {
+        resolveInitLine?.();
+      }
       if (id == null || stallInit) return;
       if (method === "turn/interrupt") {
         interrupts.push(params);
@@ -45,7 +52,7 @@ async function startWrite(t, { stallInit = false, signal = null, background = fa
   if (signal) {
     // Deliver the signal after readline has observed EOF and started the drain.
     const preload = path.join(dir, "signal.mjs");
-    fs.writeFileSync(preload, `process.stdin.once("end", () => setImmediate(() => process.emit("${signal}")));`);
+    fs.writeFileSync(preload, `process.stdin.once("end", () => setTimeout(() => process.emit("${signal}"), 30));`);
     args.push("--import", preload);
   }
   const connected = once(broker, "connection", { signal: AbortSignal.timeout(10000) });
@@ -69,7 +76,9 @@ async function startWrite(t, { stallInit = false, signal = null, background = fa
     params: { name: "rescue", arguments: { cwd: dir, prompt: "stall", write: true, background, sessionId: "chat" } }
   }) + "\n");
   const [socket] = await connected;
-  if (stallInit) await once(socket, "data");
+  if (stallInit) {
+    await Promise.race([initLineSeen, delay(5000).then(() => { throw new Error("Timed out waiting for initialize"); })]);
+  }
   const state = path.join(resolveStateDir(dir, { PLUGIN_DATA: dir }), "state.json");
   const job = () => JSON.parse(fs.readFileSync(state, "utf8")).jobs[0];
   if (!stallInit) {
@@ -80,7 +89,7 @@ async function startWrite(t, { stallInit = false, signal = null, background = fa
 }
 
 for (const disconnect of ["stdin", "stdout"]) {
-  test(`MCP ${disconnect} disconnect interrupts a foreground write turn`, async (t) => {
+  test(`MCP ${disconnect} disconnect interrupts a foreground write turn`, { timeout: 15000 }, async (t) => {
     const { child, job, interrupts, closed } = await startWrite(t);
     if (disconnect === "stdin") child.stdin.end();
     else {
@@ -95,7 +104,7 @@ for (const disconnect of ["stdin", "stdout"]) {
 }
 
 for (const signal of [null, "SIGINT", "SIGTERM"]) {
-  test(`MCP bounds a stuck initialization on EOF${signal ? " followed by " + signal : ""}`, async (t) => {
+  test(`MCP bounds a stuck initialization on EOF${signal ? " followed by " + signal : ""}`, { timeout: 15000 }, async (t) => {
     const { child, closed } = await startWrite(t, { stallInit: true, signal });
     const start = Date.now();
     child.stdin.end();
@@ -106,7 +115,7 @@ for (const signal of [null, "SIGINT", "SIGTERM"]) {
   });
 }
 
-test("a detached write worker finishes its turn after MCP disconnects", async (t) => {
+test("a detached write worker finishes its turn after MCP disconnects", { timeout: 15000 }, async (t) => {
   const { child, job, interrupts, closed, socket } = await startWrite(t, { background: true });
   child.stdin.end();
   assert.deepEqual(await closed, [0, null]);
