@@ -7,7 +7,14 @@ import readline from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { loadBrokerSession, saveBrokerSession, sendBrokerShutdown } from "../lib/broker-lifecycle.mjs";
+import {
+  clearBrokerSessionIfMatching,
+  ensureBrokerSession,
+  loadBrokerSession,
+  saveBrokerSession,
+  sendBrokerShutdown,
+  withBrokerLock
+} from "../lib/broker-lifecycle.mjs";
 import { createTempDir } from "../lib/fs.mjs";
 import { createMcpServer, MCP_TOOLS, shutdownTouchedWorkspaces } from "../scripts/mcp-server.mjs";
 
@@ -285,7 +292,7 @@ rl.on("line", (line) => {
     await new Promise((resolve) => client2.on("connect", resolve));
 
     const deferredRes = await sendBrokerShutdown(endpoint);
-    assert.deepEqual(deferredRes, { ok: true, shutdown: false, deferred: true });
+    assert.deepEqual(deferredRes, { ok: true, shutdown: false, deferred: true, stale: false, reason: "deferred" });
     await shutdownTouchedWorkspaces(new Set([ws]));
     assert.equal(loadBrokerSession(ws)?.endpoint, endpoint);
 
@@ -297,6 +304,130 @@ rl.on("line", (line) => {
     if (holder) {
       holder.kill("SIGTERM");
     }
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shutdownTouchedWorkspaces preserves live broker on timeout/malformed response, and ensures single cold-start broker", async () => {
+  const dir = createTempDir("agy-broker-hardening-");
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = path.join(dir, "plugin-data");
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const fakeCodex = path.join(binDir, "codex");
+  fs.writeFileSync(
+    fakeCodex,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { ok: true } }) + "\\n");
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(fakeCodex, 0o755);
+
+  const ws1 = path.join(dir, "ws1");
+  const ws2 = path.join(dir, "ws2");
+  const ws3 = path.join(dir, "ws3");
+  fs.mkdirSync(ws1, { recursive: true });
+  fs.mkdirSync(ws2, { recursive: true });
+  fs.mkdirSync(ws3, { recursive: true });
+
+  const serverSockets = new Set();
+  const silentSocket = path.join(dir, "silent.sock");
+  const silentServer = net.createServer((sock) => {
+    serverSockets.add(sock);
+    sock.on("close", () => serverSockets.delete(sock));
+  });
+  const badSocket = path.join(dir, "bad.sock");
+  const badServer = net.createServer((sock) => {
+    serverSockets.add(sock);
+    sock.on("close", () => serverSockets.delete(sock));
+    sock.on("data", () => sock.write("not-json\n"));
+  });
+
+  try {
+    await new Promise((resolve) => silentServer.listen(silentSocket, resolve));
+    const silentEndpoint = `unix:${silentSocket}`;
+    saveBrokerSession(ws1, { endpoint: silentEndpoint, pid: process.pid, sessionDir: dir });
+    const timeoutRes = await sendBrokerShutdown(silentEndpoint, 120);
+    assert.deepEqual(timeoutRes, { ok: false, shutdown: false, deferred: false, stale: false, reason: "timeout" });
+    await shutdownTouchedWorkspaces(new Set([ws1]), { shutdownTimeoutMs: 120 });
+    assert.equal(fs.existsSync(silentSocket), true);
+    assert.equal(loadBrokerSession(ws1)?.endpoint, silentEndpoint);
+
+    await new Promise((resolve) => badServer.listen(badSocket, resolve));
+    const badEndpoint = `unix:${badSocket}`;
+    saveBrokerSession(ws1, { endpoint: badEndpoint, pid: process.pid, sessionDir: dir });
+    await shutdownTouchedWorkspaces(new Set([ws1]), { shutdownTimeoutMs: 200 });
+    assert.equal(fs.existsSync(badSocket), true);
+    assert.equal(loadBrokerSession(ws1)?.endpoint, badEndpoint);
+
+    // In-process concurrent cold starts share one broker
+    const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, PLUGIN_DATA: process.env.PLUGIN_DATA };
+    const [sA, sB] = await Promise.all([
+      ensureBrokerSession(ws2, { env, idleTimeoutMs: 2000 }),
+      ensureBrokerSession(ws2, { env, idleTimeoutMs: 2000 })
+    ]);
+    assert.ok(sA && sB);
+    assert.equal(sA.endpoint, sB.endpoint);
+    assert.equal(sA.pid, sB.pid);
+    await sendBrokerShutdown(sA.endpoint);
+
+    // Cross-process concurrent cold starts share one broker
+    const runEnsure = () =>
+      new Promise((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import { ensureBrokerSession } from "./lib/broker-lifecycle.mjs"; const s = await ensureBrokerSession(${JSON.stringify(ws3)}, { idleTimeoutMs: 2000 }); console.log(JSON.stringify(s));`
+          ],
+          { cwd: ROOT_DIR, env, stdio: ["ignore", "pipe", "pipe"] }
+        );
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (d) => (out += d.toString()));
+        child.stderr.on("data", (d) => (err += d.toString()));
+        child.on("close", (code) => {
+          if (code === 0) resolve(JSON.parse(out.trim()));
+          else reject(new Error(`ensure subprocess exited ${code}: ${err}`));
+        });
+      });
+
+    const [pA, pB] = await Promise.all([runEnsure(), runEnsure()]);
+    assert.equal(pA.endpoint, pB.endpoint);
+    assert.equal(pA.pid, pB.pid);
+
+    // Locked conditional clear cannot delete a replacement broker's session
+    const oldEndpoint = pA.endpoint;
+    const replacementSession = { endpoint: "unix:/tmp/replacement.sock", pid: 99999 };
+    let pendingClear = null;
+    await withBrokerLock(ws3, async () => {
+      pendingClear = clearBrokerSessionIfMatching(ws3, oldEndpoint);
+      saveBrokerSession(ws3, replacementSession);
+    });
+    const clearedOld = await pendingClear;
+    assert.equal(clearedOld, false);
+    assert.equal(loadBrokerSession(ws3)?.endpoint, replacementSession.endpoint);
+    await sendBrokerShutdown(oldEndpoint);
+  } finally {
+    for (const sock of serverSockets) {
+      sock.destroy();
+    }
+    await new Promise((resolve) => silentServer.close(resolve));
+    await new Promise((resolve) => badServer.close(resolve));
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
     } else {

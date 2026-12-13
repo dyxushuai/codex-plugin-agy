@@ -110,7 +110,7 @@ async function main() {
       fs.unlinkSync(pidFile);
     }
     try {
-      clearBrokerSessionIfMatching(cwd, endpoint);
+      await clearBrokerSessionIfMatching(cwd, endpoint);
     } catch {
       // Best-effort cleanup for matching broker session metadata.
     }

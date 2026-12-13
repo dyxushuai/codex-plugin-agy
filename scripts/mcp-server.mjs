@@ -17,10 +17,9 @@ import {
   actionTransfer
 } from "../lib/actions.mjs";
 import {
-  clearBrokerSessionIfMatching,
+  cleanupBrokerSessionIfMatching,
   loadBrokerSession,
-  sendBrokerShutdown,
-  teardownBrokerSession
+  sendBrokerShutdown
 } from "../lib/broker-lifecycle.mjs";
 import { resolveWorkspaceRoot } from "../lib/workspace.mjs";
 
@@ -239,29 +238,23 @@ export function createMcpServer({
   return { handleMessage };
 }
 
-export async function shutdownTouchedWorkspaces(workspaces) {
+export async function shutdownTouchedWorkspaces(workspaces, options = {}) {
   for (const workspaceRoot of workspaces) {
     const brokerSession = loadBrokerSession(workspaceRoot);
     if (!brokerSession?.endpoint) {
       continue;
     }
-    const res = await sendBrokerShutdown(brokerSession.endpoint).catch(() => ({
+    const res = await sendBrokerShutdown(brokerSession.endpoint, options.shutdownTimeoutMs).catch(() => ({
       ok: false,
       shutdown: false,
-      deferred: false
+      deferred: false,
+      stale: false,
+      reason: "error"
     }));
-    if (res.deferred) {
+    if (!res.shutdown && !res.stale) {
       continue;
     }
-    teardownBrokerSession({
-      endpoint: brokerSession.endpoint ?? null,
-      pidFile: brokerSession.pidFile ?? null,
-      logFile: brokerSession.logFile ?? null,
-      sessionDir: brokerSession.sessionDir ?? null,
-      pid: null,
-      killProcess: null
-    });
-    clearBrokerSessionIfMatching(workspaceRoot, brokerSession.endpoint);
+    await cleanupBrokerSessionIfMatching(workspaceRoot, brokerSession);
   }
 }
 
