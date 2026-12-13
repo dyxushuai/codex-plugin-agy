@@ -5,11 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { actionCancel } from "../lib/actions.mjs";
+import { actionCancel, actionReview, actionAdversarialReview, actionRunWorker } from "../lib/actions.mjs";
 import { createTempDir } from "../lib/fs.mjs";
 import { enqueueBackgroundJob, findLatestResumableTaskJob } from "../lib/job-runner.mjs";
-import { verifyWorkerProcess } from "../lib/process.mjs";
-import { loadState, MAX_JOBS, resolveJobFile, upsertJob, writeJobFile } from "../lib/state.mjs";
+import { runCommandChecked, verifyWorkerProcess } from "../lib/process.mjs";
+import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
+import { loadState, MAX_JOBS, resolveJobFile, resolveStateDir, upsertJob, writeJobFile } from "../lib/state.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -155,11 +156,34 @@ test("actionCancel never kills foreground host process and verifies background w
     );
     assert.equal(killed, false);
 
-    // verifyWorkerProcess cmdline check
+    // verifyWorkerProcess cmdline check (Linux)
     const cmdFile = path.join(dir, "cmdline");
     fs.writeFileSync(cmdFile, ["node", "/repo/scripts/codex-companion.mjs", "task-worker", "--job-id", "bg-job-2"].join("\0"));
     assert.equal(verifyWorkerProcess(4242, "bg-job-2", { platform: "linux", procCmdlinePath: cmdFile }).verified, true);
     assert.equal(verifyWorkerProcess(4242, "other-job", { platform: "linux", procCmdlinePath: cmdFile }).reason, "pid-reused");
+
+    // Non-Linux (darwin ps verification + win32 fail-closed)
+    assert.equal(
+      verifyWorkerProcess(4242, "bg-job-2", {
+        platform: "darwin",
+        runCommandImpl: () => ({ status: 0, stdout: "node /repo/scripts/codex-companion.mjs task-worker --job-id bg-job-2\n", error: null })
+      }).verified,
+      true
+    );
+    assert.equal(
+      verifyWorkerProcess(4242, "other-job", {
+        platform: "darwin",
+        runCommandImpl: () => ({ status: 0, stdout: "node /repo/scripts/codex-companion.mjs task-worker --job-id bg-job-2\n", error: null })
+      }).reason,
+      "pid-reused"
+    );
+    const winAlive = verifyWorkerProcess(4242, "bg-job-2", {
+      platform: "win32",
+      killImpl: () => {}
+    });
+    assert.equal(winAlive.alive, true);
+    assert.equal(winAlive.verified, false);
+    assert.equal(winAlive.reason, "identity-unverifiable-on-platform");
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
@@ -212,6 +236,150 @@ test("enqueueBackgroundJob persists before spawn, guards PID update, and exclude
     assert.equal(picked?.id, "task-1");
     assert.equal(picked?.threadId, "th-rescue");
   } finally {
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cancelled queued job cannot execute in actionRunWorker and raced spawn is terminated", async () => {
+  const dir = createTempDir("agy-queued-cancel-");
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = path.join(dir, "data");
+
+  try {
+    const workspace = path.join(dir, "ws");
+    fs.mkdirSync(workspace, { recursive: true });
+
+    const job = {
+      id: "task-q-cancel-1",
+      kind: "task",
+      jobClass: "task",
+      executionMode: "background",
+      title: "Codex Task",
+      workspaceRoot: workspace,
+      summary: "Should not run"
+    };
+    const request = { cwd: workspace, prompt: "Should not run", write: true, jobId: job.id };
+    writeJobFile(workspace, job.id, { ...job, status: "queued", phase: "queued", workerPid: null, pid: null, request });
+    upsertJob(workspace, { ...job, status: "queued", phase: "queued", workerPid: null, pid: null });
+
+    await actionCancel({ cwd: workspace, jobId: job.id, interruptFn: async () => ({ attempted: false, interrupted: false }) });
+
+    const outcome = await actionRunWorker({ cwd: workspace, jobId: job.id });
+    assert.equal(outcome.skipped, true);
+    assert.equal(loadState(workspace).jobs.find((j) => j.id === job.id)?.status, "cancelled");
+
+    // Raced parent spawn after queued cancellation terminates verified child PID
+    let killedPid = null;
+    const job2 = { ...job, id: "task-q-cancel-2" };
+    enqueueBackgroundJob(workspace, job2, { ...request, jobId: job2.id }, {
+      spawnImpl: () => {
+        upsertJob(workspace, { id: job2.id, status: "cancelled", phase: "cancelled" });
+        return { pid: 77777, unref() {} };
+      },
+      verifyWorkerFn: () => ({ alive: true, verified: true }),
+      terminateFn: (pid) => {
+        killedPid = pid;
+      }
+    });
+    assert.equal(killedPid, 77777);
+  } finally {
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("state.mjs recovers concurrent dead stale locks and empty crash lockfiles safely", async () => {
+  const dir = createTempDir("agy-stale-lock-");
+  const prevPluginData = process.env.PLUGIN_DATA;
+  const pluginData = path.join(dir, "data");
+  process.env.PLUGIN_DATA = pluginData;
+
+  try {
+    const workspace = path.join(dir, "ws");
+    fs.mkdirSync(workspace, { recursive: true });
+    const stateDir = resolveStateDir(workspace);
+    fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+    const lockPath = path.join(stateDir, ".state.lock");
+
+    // Stale lock with dead PID reclaimed concurrently by two contenders
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999998, createdAt: Date.now() - 60000, token: "dead-1" }), "utf8");
+    const env = { ...process.env, PLUGIN_DATA: pluginData };
+    const code = (id) => `
+      import { upsertJob } from "./lib/state.mjs";
+      upsertJob(${JSON.stringify(workspace)}, { id: ${JSON.stringify(id)}, status: "completed" });
+    `;
+    await Promise.all([runNodeScript(code("stale-A"), env), runNodeScript(code("stale-B"), env)]);
+    assert.deepEqual(
+      loadState(workspace).jobs.map((j) => j.id).sort(),
+      ["stale-A", "stale-B"]
+    );
+
+    // Empty 0-byte lockfile older than staleMs is reclaimed
+    fs.writeFileSync(lockPath, "", "utf8");
+    const oldTime = new Date(Date.now() - 60000);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+    upsertJob(workspace, { id: "after-empty-lock", status: "completed" });
+    assert.ok(loadState(workspace).jobs.some((j) => j.id === "after-empty-lock"));
+  } finally {
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("actionReview and actionAdversarialReview reject explicit danger-full-access when bwrap works", async () => {
+  const dir = createTempDir("agy-rev-ro-");
+  const prevPath = process.env.PATH;
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = path.join(dir, "data");
+
+  try {
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const fakeBwrap = path.join(binDir, "bwrap");
+    fs.writeFileSync(fakeBwrap, "#!/usr/bin/env sh\nexit 0\n", "utf8");
+    fs.chmodSync(fakeBwrap, 0o755);
+
+    const fakeCodex = path.join(binDir, "codex");
+    fs.writeFileSync(fakeCodex, "#!/usr/bin/env sh\necho 'codex-cli 0.99.0'\nexit 0\n", "utf8");
+    fs.chmodSync(fakeCodex, 0o755);
+
+    const repoDir = path.join(dir, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    runCommandChecked("git", ["init", "-b", "main"], { cwd: repoDir });
+    runCommandChecked("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    runCommandChecked("git", ["config", "user.email", "t@example.com"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "a.txt"), "1\n", "utf8");
+    runCommandChecked("git", ["add", "a.txt"], { cwd: repoDir });
+    runCommandChecked("git", ["commit", "-m", "init"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "a.txt"), "2\n", "utf8");
+
+    process.env.PATH = `${binDir}:${prevPath}`;
+    resetBwrapProbeCache();
+
+    await assert.rejects(
+      () => actionReview({ cwd: repoDir, sandbox: "danger-full-access" }),
+      /Cannot elevate read-only operation/
+    );
+    await assert.rejects(
+      () => actionAdversarialReview({ cwd: repoDir, sandbox: "danger-full-access" }),
+      /Cannot elevate read-only operation/
+    );
+  } finally {
+    resetBwrapProbeCache();
+    process.env.PATH = prevPath;
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
     } else {

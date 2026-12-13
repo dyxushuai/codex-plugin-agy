@@ -136,10 +136,18 @@ test("session-context.mjs records per-session and active-session metadata", () =
     // Known session ID with missing record MUST return null (never cross-leak conv-2)
     assert.equal(resolveSessionContext(workspace, { AGY_CODEX_SESSION_ID: "missing-conv" }), null);
 
-    // Unknown session ID with multiple recent sessions MUST flag ambiguity
+    // Unknown session ID with multiple sessions (even mixed-age) MUST flag ambiguity
+    const conv1File = path.join(path.dirname(fromEnv.transcriptPath));
+    const sessionsDir = path.join(resolveStateDir(workspace), "sessions");
+    const conv1JsonPath = path.join(sessionsDir, "conv-1.json");
+    const conv1Data = readJsonFile(conv1JsonPath);
+    conv1Data.updatedAt = "2020-01-01T00:00:00.000Z";
+    writeJsonAtomic(conv1JsonPath, conv1Data);
+
     const ambiguous = resolveSessionContext(workspace, {});
     assert.equal(ambiguous?.ambiguous, true);
     assert.equal(ambiguous?.candidates?.length, 2);
+    void conv1File;
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
@@ -238,16 +246,18 @@ test("sandbox.mjs probes bwrap, reads codex config.toml, and enforces fallback v
   assert.equal(clampedEnv.sandbox, "read-only");
   assert.equal(clampedEnv.source, "read-only-ceiling");
 
-  assert.throws(
-    () =>
-      resolveSandboxPolicy({
-        requested: "workspace-write",
-        env: {},
-        write: false,
-        bwrapProbe: okBwrap
-      }),
-    /Cannot elevate read-only operation/
-  );
+  for (const mode of ["workspace-write", "danger-full-access"]) {
+    assert.throws(
+      () =>
+        resolveSandboxPolicy({
+          requested: mode,
+          env: {},
+          write: false,
+          bwrapProbe: okBwrap
+        }),
+      /Cannot elevate read-only operation/
+    );
+  }
 
   // Auto + bwrap supported
   assert.deepEqual(
