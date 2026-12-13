@@ -162,8 +162,8 @@ async function main() {
 
     case "task": {
       const { options, positionals } = parseCommandInput(argv, {
-        valueOptions: ["model", "effort", "cwd", "prompt-file", "sandbox"],
-        booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
+        valueOptions: ["model", "effort", "cwd", "prompt-file", "sandbox", "job-kind"],
+        booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "ephemeral"],
         aliasMap: { m: "model" }
       });
       const cwd = resolveCommandCwd(options);
@@ -177,6 +177,8 @@ async function main() {
         effort: options.effort,
         sandbox: options.sandbox,
         background: Boolean(options.background),
+        ephemeral: Boolean(options.ephemeral),
+        jobKind: options["job-kind"] ?? "task",
         onProgress: createStderrProgress(options.json)
       });
       emitActionResult(result, options.json);
