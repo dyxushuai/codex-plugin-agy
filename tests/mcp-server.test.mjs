@@ -479,17 +479,24 @@ rl.on("line", (line) => {
     fs.mkdirSync(w, { recursive: true });
   }
 
-  const contradictory = makeReplyServer(path.join(dir, "both.sock"), { id: 1, result: { shutdown: true, deferred: true } });
-  const mismatchedId = makeReplyServer(path.join(dir, "id2.sock"), { id: 2, result: { shutdown: true } });
-  const rpcError = makeReplyServer(path.join(dir, "err.sock"), {
-    id: 1,
-    error: { code: -32000, message: "boom" },
-    result: { shutdown: true }
-  });
+  const invalidAckCases = [
+    makeReplyServer(path.join(dir, "both.sock"), { id: 1, result: { shutdown: true, deferred: true } }),
+    makeReplyServer(path.join(dir, "id2.sock"), { id: 2, result: { shutdown: true, deferred: false } }),
+    makeReplyServer(path.join(dir, "err.sock"), {
+      id: 1,
+      error: { code: -32000, message: "boom" },
+      result: { shutdown: true, deferred: false }
+    }),
+    makeReplyServer(path.join(dir, "str-deferred.sock"), { id: 1, result: { shutdown: true, deferred: "true" } }),
+    makeReplyServer(path.join(dir, "num-deferred.sock"), { id: 1, result: { shutdown: true, deferred: 1 } }),
+    makeReplyServer(path.join(dir, "null-deferred.sock"), { id: 1, result: { shutdown: true, deferred: null } }),
+    makeReplyServer(path.join(dir, "missing-deferred.sock"), { id: 1, result: { shutdown: true } }),
+    makeReplyServer(path.join(dir, "null-err-key.sock"), { id: 1, error: null, result: { shutdown: true, deferred: false } })
+  ];
 
   try {
-    // 1. Contradictory, mismatched ID, and RPC-error shutdown acks must preserve live broker & broker.json
-    for (const entry of [contradictory, mismatchedId, rpcError]) {
+    // 1. Malformed, contradictory, mismatched-ID, or RPC-error shutdown acks must preserve live broker & broker.json
+    for (const entry of invalidAckCases) {
       await new Promise((resolve) => entry.srv.listen(entry.sockPath, resolve));
       saveBrokerSession(wsAck, { endpoint: entry.endpoint, pid: process.pid, sessionDir: dir });
       const res = await sendBrokerShutdown(entry.endpoint, 200);
@@ -550,9 +557,11 @@ rl.on("line", (line) => {
     for (const sock of serverSockets) {
       sock.destroy();
     }
-    await new Promise((resolve) => contradictory.srv.close(resolve));
-    await new Promise((resolve) => mismatchedId.srv.close(resolve));
-    await new Promise((resolve) => rpcError.srv.close(resolve));
+    for (const entry of invalidAckCases) {
+      if (entry.srv.listening) {
+        await new Promise((resolve) => entry.srv.close(resolve));
+      }
+    }
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
     } else {
