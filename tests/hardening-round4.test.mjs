@@ -22,6 +22,7 @@ import { captureTurn } from "../lib/codex-turn.mjs";
 import { collectTouchedFiles } from "../lib/codex-items.mjs";
 import { renderTaskResult } from "../lib/render.mjs";
 import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
+import { ensureStateDir, resolveStateDir } from "../lib/state.mjs";
 import { extractAgyConversationForTransfer } from "../lib/transcript.mjs";
 import { evaluatePreToolSession } from "../scripts/hooks/pre-tool-session.mjs";
 import { createMcpServer, shutdownTouchedWorkspaces } from "../scripts/mcp-server.mjs";
@@ -116,6 +117,18 @@ test("shared brokers are isolated per CODEX_HOME across load, runtime status, an
     clearBrokerSession(dir, envA);
     assert.equal(loadBrokerSession(dir, envA), null);
     assert.equal(loadBrokerSession(dir, envB)?.endpoint, `unix:${sockB}`);
+
+    // Unscoped legacy broker.json without codexHome must be rejected on default CODEX_HOME.
+    ensureStateDir(dir);
+    fs.writeFileSync(path.join(resolveStateDir(dir), "broker.json"), JSON.stringify({ endpoint: `unix:${sockA}`, pid: 1001 }));
+    assert.equal(loadBrokerSession(dir, { ...process.env, CODEX_HOME: "" }), null);
+
+    // Relative CODEX_HOME resolves against target cwd cleanly even from another process.cwd().
+    const relHome = path.join(dir, "rel-home");
+    fs.mkdirSync(relHome, { recursive: true });
+    saveBrokerSession(dir, { endpoint: `unix:${sockA}`, pid: 1001 }, { ...process.env, CODEX_HOME: "./rel-home" });
+    assert.equal(loadBrokerSession(dir, { ...process.env, CODEX_HOME: relHome })?.endpoint, `unix:${sockA}`);
+    clearBrokerSession(dir, { ...process.env, CODEX_HOME: relHome });
   });
 });
 
@@ -273,6 +286,24 @@ test("extractAgyConversationForTransfer preserves latest assistant outcome behin
   assert.match(out.text, /Give final status/);
   assert.match(out.text, /FINAL_OUTCOME: bug fixed cleanly\./);
   assert.match(out.text, /\[Earlier intermediate turns omitted to fit transfer budget\]/);
+
+  // Extreme min budget (256 chars) with 5 long turns must stay within budget without chopping off the final outcome.
+  const tightFile = path.join(dir, "tight.jsonl");
+  fs.writeFileSync(
+    tightFile,
+    [
+      JSON.stringify({ type: "USER_INPUT", content: `<USER_REQUEST>Initial ask ${"a".repeat(200)}</USER_REQUEST>` }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: `Early reply ${"b".repeat(200)}` }),
+      JSON.stringify({ type: "USER_INPUT", content: `<USER_REQUEST>Latest question ${"c".repeat(200)}</USER_REQUEST>` }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: `Intermediate spam ${"d".repeat(200)}` }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: `FINAL_END_MARKER ${"e".repeat(200)}` })
+    ].join("\n"),
+    "utf8"
+  );
+  const tight = extractAgyConversationForTransfer(tightFile, { maxChars: 256 });
+  assert.equal(tight.truncated, true);
+  assert.ok(tight.text.length <= 256, `Expected <= 256, got ${tight.text.length}`);
+  assert.match(tight.text, /FINAL_END_MARKER/);
 });
 
 test("PreToolUse hook and MCP server fail closed when session identity is missing", async (t) => {
@@ -288,7 +319,10 @@ test("PreToolUse hook and MCP server fail closed when session identity is missin
     ["mcp_codex_companion_result", {}],
     ["mcp_codex_companion_cancel", {}],
     ["mcp_codex_companion_status", {}],
-    ["mcp_codex_companion_rescue", { resume: true }]
+    ["mcp_codex_companion_rescue", { resume: true }],
+    ["mcp_codex_companion_rescue", { background: true }],
+    ["mcp_codex_companion_review", { background: true }],
+    ["mcp_codex_companion_adversarial_review", { background: true }]
   ]) {
     assert.equal(evaluatePreToolSession({ conversationId: "", toolCall: { name, args } }).decision, "deny", name);
   }
@@ -301,16 +335,21 @@ test("PreToolUse hook and MCP server fail closed when session identity is missin
         status: async () => ({ rendered: "ok-all", payload: { ok: true }, exitStatus: 0 }),
         result: async () => ({ rendered: "leak", payload: {}, exitStatus: 0 }),
         cancel: async () => ({ rendered: "leak", payload: {}, exitStatus: 0 }),
-        rescue: async () => ({ rendered: "leak", payload: {}, exitStatus: 0 })
+        rescue: async () => ({ rendered: "leak", payload: {}, exitStatus: 0 }),
+        review: async () => ({ rendered: "leak", payload: {}, exitStatus: 0 }),
+        adversarial_review: async () => ({ rendered: "leak", payload: {}, exitStatus: 0 })
       }
     });
     for (const [name, args] of [
       ["result", { cwd: dir }],
       ["cancel", { cwd: dir }],
       ["status", { cwd: dir }],
-      ["rescue", { cwd: dir, resume: true }]
+      ["rescue", { cwd: dir, resume: true }],
+      ["rescue", { cwd: dir, background: true }],
+      ["review", { cwd: dir, background: true }],
+      ["adversarial_review", { cwd: dir, background: true }]
     ]) {
-      const res = await server.handleMessage({ id: name, method: "tools/call", params: { name, arguments: args } });
+      const res = await server.handleMessage({ id: `${name}-${JSON.stringify(args)}`, method: "tools/call", params: { name, arguments: args } });
       assert.equal(res.result.isError, true, name);
       assert.match(res.result.content[0].text, /Missing conversation sessionId/);
     }

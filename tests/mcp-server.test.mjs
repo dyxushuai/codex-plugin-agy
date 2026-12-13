@@ -13,6 +13,7 @@ import {
   clearBrokerSessionIfMatching,
   ensureBrokerSession,
   loadBrokerSession,
+  resolveBrokerLockFile,
   saveBrokerSession,
   sendBrokerShutdown,
   withBrokerLock
@@ -523,11 +524,12 @@ rl.on("line", (line) => {
     // 2. Fresh .broker.lock left behind by a crashed process is reclaimed immediately (< 15s staleMs)
     const crashStateDir = resolveStateDir(wsCrash);
     fs.mkdirSync(crashStateDir, { recursive: true });
+    const crashLockFile = resolveBrokerLockFile(wsCrash);
     const crashChild = spawn(
       process.execPath,
       [
         "-e",
-        `import fs from "node:fs"; import path from "node:path"; fs.writeFileSync(path.join(${JSON.stringify(crashStateDir)}, ".broker.lock"), JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: "crashed-1" }));`
+        `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(crashLockFile)}, JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: "crashed-1" }));`
       ],
       { stdio: "ignore" }
     );
@@ -547,7 +549,7 @@ rl.on("line", (line) => {
     const blockedStateDir = resolveStateDir(wsBlocked);
     fs.mkdirSync(blockedStateDir, { recursive: true });
     fs.writeFileSync(
-      path.join(blockedStateDir, ".broker.lock"),
+      resolveBrokerLockFile(wsBlocked),
       JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: "live-holder" })
     );
     saveBrokerSession(wsBlocked, { endpoint: `unix:${path.join(dir, "missing-blocked.sock")}`, pid: 999999 });

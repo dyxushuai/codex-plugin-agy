@@ -10,7 +10,7 @@ import { actionTask, actionTransfer } from "../lib/actions.mjs";
 import { getCodexAuthStatus } from "../lib/codex-auth.mjs";
 import { captureTurn } from "../lib/codex-turn.mjs";
 import { runAppServerReview, runAppServerTurn } from "../lib/codex.mjs";
-import { saveBrokerSession } from "../lib/broker-lifecycle.mjs";
+import { clearBrokerSession, saveBrokerSession } from "../lib/broker-lifecycle.mjs";
 import { createTempDir } from "../lib/fs.mjs";
 import { resolveResultJob } from "../lib/job-control.mjs";
 import { executeReviewRun } from "../lib/job-runner.mjs";
@@ -405,7 +405,7 @@ if (args[0] === "app-server") {
 
     for (const s of busySockets) s.destroy();
     await new Promise((r) => busySrv.close(r));
-    fs.unlinkSync(path.join(path.dirname(resolveJobFile(repo, "x")), "..", "broker.json"));
+    clearBrokerSession(repo);
 
     // 3. Native review turn error is preserved in payload and rendered output
     const revOut = await executeReviewRun({ cwd: repo, scope: "working-tree", reviewName: "Review" });

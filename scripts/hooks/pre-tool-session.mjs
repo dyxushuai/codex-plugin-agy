@@ -10,7 +10,10 @@ import { resolveWorkspaceRoot } from "../../lib/workspace.mjs";
 function requiresBoundSession(toolName, args = {}) {
   if (toolName === "mcp_codex_companion_result" || toolName === "mcp_codex_companion_cancel") return true;
   if (toolName === "mcp_codex_companion_status") return !args.all;
-  if (toolName === "mcp_codex_companion_rescue") return Boolean(args.resume);
+  if (toolName === "mcp_codex_companion_rescue") return Boolean(args.resume || args.background);
+  if (toolName === "mcp_codex_companion_review" || toolName === "mcp_codex_companion_adversarial_review") {
+    return Boolean(args.background);
+  }
   return false;
 }
 

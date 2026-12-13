@@ -154,7 +154,8 @@ const MCP_TOOL_MAP = new Map(MCP_TOOLS.map((tool) => [tool.name, tool]));
 function requiresMcpSessionId(name, args = {}) {
   if (name === "result" || name === "cancel") return true;
   if (name === "status") return !args.all;
-  if (name === "rescue") return Boolean(args.resume);
+  if (name === "rescue") return Boolean(args.resume || args.background);
+  if (name === "review" || name === "adversarial_review") return Boolean(args.background);
   return false;
 }
 const MCP_SHUTDOWN_DRAIN_MS = 3000;

@@ -160,7 +160,13 @@ if (process.argv.includes("app-server") && process.argv.includes("--help")) {
   fs.mkdirSync(dropWs, { recursive: true });
   const mcpProc = spawn(process.execPath, [MCP_SERVER_PATH], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, PATH: `${binDir}:${process.env.PATH}`, PLUGIN_DATA: pdata, DROP_CWD_ON_HELP: dropWs }
+    env: {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH}`,
+      PLUGIN_DATA: pdata,
+      AGY_CODEX_SANDBOX: "danger-full-access",
+      DROP_CWD_ON_HELP: dropWs
+    }
   });
   const rl = readline.createInterface({ input: mcpProc.stdout });
   const rpc = (id, method, params) =>
