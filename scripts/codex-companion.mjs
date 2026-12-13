@@ -16,7 +16,7 @@ import {
   actionTaskResumeCandidate,
   actionTransfer
 } from "../lib/actions.mjs";
-import { parseArgs, splitRawArgumentString } from "../lib/args.mjs";
+import { parseArgs } from "../lib/args.mjs";
 import { readStdinIfPiped } from "../lib/fs.mjs";
 
 function printUsage() {
@@ -37,19 +37,8 @@ function printUsage() {
   );
 }
 
-function normalizeArgv(argv) {
-  if (argv.length === 1) {
-    const [raw] = argv;
-    if (!raw || !raw.trim()) {
-      return [];
-    }
-    return splitRawArgumentString(raw);
-  }
-  return argv;
-}
-
 function parseCommandInput(argv, config = {}) {
-  return parseArgs(normalizeArgv(argv), {
+  return parseArgs(argv, {
     ...config,
     aliasMap: {
       C: "cwd",

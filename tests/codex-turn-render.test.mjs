@@ -36,6 +36,10 @@ test("codex-turn.mjs captures buffered notifications, touched files, and reasoni
     async () => {
       // Simulate notification arriving before startRequest resolves (buffered)
       fakeClient.notificationHandler({
+        method: "thread/started",
+        params: { thread: { id: "sub-thread-1", name: "worker-alpha" } }
+      });
+      fakeClient.notificationHandler({
         method: "turn/started",
         params: { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } }
       });
@@ -73,6 +77,7 @@ test("codex-turn.mjs captures buffered notifications, touched files, and reasoni
   );
 
   assert.equal(turnState.turnId, "turn-1");
+  assert.equal(turnState.threadLabels.get("sub-thread-1"), "worker-alpha");
   assert.equal(turnState.lastAgentMessage, "Done!");
   assert.deepEqual(collectTouchedFiles(turnState.fileChanges), ["lib/foo.mjs"]);
   assert.deepEqual(turnState.reasoningSummary, ["Checked sandbox flags"]);

@@ -8,6 +8,7 @@ import process from "node:process";
 import { parseArgs } from "../lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "../lib/app-server.mjs";
 import { parseBrokerEndpoint } from "../lib/broker-endpoint.mjs";
+import { clearBrokerSessionIfMatching } from "../lib/broker-lifecycle.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -108,6 +109,11 @@ async function main() {
     if (pidFile && fs.existsSync(pidFile)) {
       fs.unlinkSync(pidFile);
     }
+    try {
+      clearBrokerSessionIfMatching(cwd, endpoint);
+    } catch {
+      // Best-effort cleanup for matching broker session metadata.
+    }
   }
 
   function scheduleIdleShutdown(server) {
@@ -193,7 +199,15 @@ async function main() {
         }
 
         if (message.id !== undefined && message.method === "broker/shutdown") {
-          send(socket, { id: message.id, result: {} });
+          const otherBusy =
+            sockets.size > 1 ||
+            (activeRequestSocket && activeRequestSocket !== socket) ||
+            (activeStreamSocket && activeStreamSocket !== socket);
+          if (otherBusy) {
+            send(socket, { id: message.id, result: { shutdown: false, deferred: true, reason: "busy" } });
+            continue;
+          }
+          send(socket, { id: message.id, result: { shutdown: true, deferred: false } });
           await shutdown(server);
           process.exit(0);
         }

@@ -54,7 +54,7 @@ Plugin rules in `rules/AGENTS.md` enforce two invariants across every session. R
 
 `hooks.json` registers two lifecycle hooks:
 
-- `codex-session` (`SessionStart`) initializes session tracking and cleans up stale state via `./scripts/hooks/session-start.mjs`.
+- `codex-session` (`SessionStart`) records workspace session context and checks Codex CLI readiness and stop-gate status via `./scripts/hooks/session-start.mjs`.
 - `codex-stop-review-gate` (`Stop`) invokes `./scripts/hooks/stop-review-gate.mjs` when an agent turn ends.
 
 The stop gate is disabled by default. Enable or disable it with `/codex:setup --enable-review-gate` or `/codex:setup --disable-review-gate`. When active, the gate sends the assistant turn and `prompts/stop-review-gate.md` to Codex. Pure status, setup, or review-only turns return `ALLOW:` immediately. Turns that made direct edits return `ALLOW:` or `BLOCK:` on the first line.

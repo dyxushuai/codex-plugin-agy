@@ -7,10 +7,11 @@ import { fileURLToPath } from "node:url";
 
 import { actionCancel, actionReview, actionAdversarialReview, actionRunWorker } from "../lib/actions.mjs";
 import { createTempDir } from "../lib/fs.mjs";
-import { enqueueBackgroundJob, findLatestResumableTaskJob } from "../lib/job-runner.mjs";
+import { createTrackedProgress, enqueueBackgroundJob, findLatestResumableTaskJob } from "../lib/job-runner.mjs";
 import { runCommandChecked, verifyWorkerProcess } from "../lib/process.mjs";
 import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
-import { cancelQueuedJob, loadState, MAX_JOBS, readJobFile, resolveJobFile, resolveStateDir, upsertJob, withStateLock, writeJobFile } from "../lib/state.mjs";
+import { cancelQueuedJob, createJobFiles, finalizeJobRecord, listJobs, loadState, MAX_JOBS, readJobFile, resolveJobFile, resolveStateDir, upsertJob, withStateLock, writeJobFile } from "../lib/state.mjs";
+import { createJobProgressUpdater } from "../lib/tracked-jobs.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -463,6 +464,96 @@ test("actionReview and actionAdversarialReview reject explicit danger-full-acces
   } finally {
     resetBwrapProbeCache();
     process.env.PATH = prevPath;
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("dual-file progress, half-commit self-healing, spawn errors, and empty argv cmdline are safe", async () => {
+  const dir = createTempDir("agy-dual-hardening-");
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = path.join(dir, "data");
+
+  try {
+    const workspace = path.join(dir, "ws");
+    fs.mkdirSync(workspace, { recursive: true });
+
+    // 1. Late progress update cannot resurrect cancelled job, and createTrackedProgress deduplicates
+    const pJob = { id: "prog-1", kind: "task", jobClass: "task", title: "Task", workspaceRoot: workspace, status: "running", phase: "starting" };
+    createJobFiles(workspace, pJob.id, pJob);
+    const updater = createJobProgressUpdater(workspace, pJob.id);
+    updater({ phase: "editing", threadId: "th-p1" });
+    assert.equal(readJobFile(resolveJobFile(workspace, pJob.id)).phase, "editing");
+
+    const { progress } = createTrackedProgress(pJob);
+    let logWrites = 0;
+    const origMtimeMs = () => fs.statSync(resolveJobFile(workspace, pJob.id)).mtimeMs;
+    progress({ message: "working", phase: "verifying" });
+    const afterFirst = readJobFile(resolveJobFile(workspace, pJob.id)).updatedAt;
+    // Same phase should not rewrite job file
+    progress({ message: "working again", phase: "verifying" });
+    assert.equal(readJobFile(resolveJobFile(workspace, pJob.id)).updatedAt, afterFirst);
+    void origMtimeMs;
+    void logWrites;
+
+    // Cancel and then fire late progress event
+    finalizeJobRecord(workspace, pJob.id, ({ indexRecord, fileRecord, merged }) => ({
+      fileRecord: { ...merged, status: "cancelled", phase: "cancelled" },
+      indexRecord: { ...(indexRecord ?? fileRecord), status: "cancelled", phase: "cancelled" }
+    }));
+    updater({ phase: "finalizing", turnId: "turn-late" });
+    assert.equal(readJobFile(resolveJobFile(workspace, pJob.id)).status, "cancelled");
+    assert.equal(listJobs(workspace).find((j) => j.id === pJob.id)?.status, "cancelled");
+
+    // 2. Half-commit self-healing: terminal file + stale active index heals via listJobs / finalizeJobRecord / actionCancel
+    const halfId = "half-commit-1";
+    createJobFiles(workspace, halfId, { id: halfId, executionMode: "background", status: "cancelled", phase: "cancelled", workerPid: null });
+    upsertJob(workspace, { id: halfId, executionMode: "background", status: "running", phase: "starting", workerPid: null });
+    assert.equal(loadState(workspace).jobs.find((j) => j.id === halfId)?.status, "running");
+
+    const cancelRes = finalizeJobRecord(workspace, halfId, () => {
+      throw new Error("should not build next when already terminal on disk");
+    });
+    assert.equal(cancelRes.transitioned, false);
+    assert.equal(cancelRes.healed, true);
+    assert.equal(cancelRes.status, "cancelled");
+    assert.equal(loadState(workspace).jobs.find((j) => j.id === halfId)?.status, "cancelled");
+
+    const halfListId = "half-commit-2";
+    createJobFiles(workspace, halfListId, { id: halfListId, status: "completed", phase: "done" });
+    upsertJob(workspace, { id: halfListId, status: "running", phase: "starting" });
+    assert.equal(listJobs(workspace).find((j) => j.id === halfListId)?.status, "completed");
+    assert.equal(loadState(workspace).jobs.find((j) => j.id === halfListId)?.status, "completed");
+
+    // 3. enqueueBackgroundJob index omits request payload and spawn catch preserves cancelled status
+    const enqJob = { id: "enq-cancel-1", kind: "task", jobClass: "task", title: "T", workspaceRoot: workspace, summary: "s" };
+    assert.throws(
+      () =>
+        enqueueBackgroundJob(workspace, enqJob, { cwd: workspace, prompt: "secret prompt", jobId: enqJob.id }, {
+          spawnImpl: () => {
+            assert.equal("request" in loadState(workspace).jobs.find((j) => j.id === enqJob.id), false);
+            cancelQueuedJob(workspace, enqJob.id);
+            throw new Error("ENOENT spawn");
+          }
+        }),
+      /ENOENT spawn/
+    );
+    assert.equal(readJobFile(resolveJobFile(workspace, enqJob.id)).status, "cancelled");
+    assert.equal(listJobs(workspace).find((j) => j.id === enqJob.id)?.status, "cancelled");
+
+    // 4. Empty argv value between flags in Linux /proc/<pid>/cmdline is NOT collapsed
+    const emptyArgCmd = path.join(dir, "cmdline-empty-arg");
+    fs.writeFileSync(
+      emptyArgCmd,
+      `${["node", "/repo/scripts/codex-companion.mjs", "task-worker", "--job-id=job-A", "--cwd", "", "--job-id=job-B"].join("\0")}\0`
+    );
+    assert.equal(verifyWorkerProcess(4242, "job-A", { platform: "linux", procCmdlinePath: emptyArgCmd }).verified, false);
+    assert.equal(verifyWorkerProcess(4242, "job-B", { platform: "linux", procCmdlinePath: emptyArgCmd }).verified, false);
+  } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
     } else {

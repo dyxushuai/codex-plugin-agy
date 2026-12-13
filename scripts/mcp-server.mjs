@@ -17,12 +17,11 @@ import {
   actionTransfer
 } from "../lib/actions.mjs";
 import {
-  clearBrokerSession,
+  clearBrokerSessionIfMatching,
   loadBrokerSession,
   sendBrokerShutdown,
   teardownBrokerSession
 } from "../lib/broker-lifecycle.mjs";
-import { terminateProcessTree } from "../lib/process.mjs";
 import { resolveWorkspaceRoot } from "../lib/workspace.mjs";
 
 const PLUGIN_MANIFEST = JSON.parse(
@@ -246,16 +245,23 @@ export async function shutdownTouchedWorkspaces(workspaces) {
     if (!brokerSession?.endpoint) {
       continue;
     }
-    await sendBrokerShutdown(brokerSession.endpoint).catch(() => {});
+    const res = await sendBrokerShutdown(brokerSession.endpoint).catch(() => ({
+      ok: false,
+      shutdown: false,
+      deferred: false
+    }));
+    if (res.deferred) {
+      continue;
+    }
     teardownBrokerSession({
       endpoint: brokerSession.endpoint ?? null,
       pidFile: brokerSession.pidFile ?? null,
       logFile: brokerSession.logFile ?? null,
       sessionDir: brokerSession.sessionDir ?? null,
-      pid: brokerSession.pid ?? null,
-      killProcess: terminateProcessTree
+      pid: null,
+      killProcess: null
     });
-    clearBrokerSession(workspaceRoot);
+    clearBrokerSessionIfMatching(workspaceRoot, brokerSession.endpoint);
   }
 }
 
@@ -274,14 +280,14 @@ function runStdioServer() {
   });
 
   let shuttingDown = false;
-  let inFlight = Promise.resolve();
+  const activeRequests = new Set();
 
   async function shutdownAndExit(code = 0) {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
-    await inFlight.catch(() => {});
+    await Promise.allSettled([...activeRequests]);
     await shutdownTouchedWorkspaces(touchedWorkspaces);
     process.exit(code);
   }
@@ -292,7 +298,8 @@ function runStdioServer() {
     if (!trimmed) {
       return;
     }
-    inFlight = inFlight.then(async () => {
+    let task;
+    task = (async () => {
       let parsed;
       try {
         parsed = JSON.parse(trimmed);
@@ -304,7 +311,10 @@ function runStdioServer() {
       if (response) {
         writeMessage(response);
       }
+    })().finally(() => {
+      activeRequests.delete(task);
     });
+    activeRequests.add(task);
   });
 
   rl.on("close", () => {

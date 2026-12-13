@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { createTempDir } from "../lib/fs.mjs";
 import { interpolateTemplate } from "../lib/prompts.mjs";
 import { resolveSessionContext } from "../lib/session-context.mjs";
-import { setConfig } from "../lib/state.mjs";
+import { listJobs, readJobFile, resolveJobFile, setConfig } from "../lib/state.mjs";
 import { evaluateSessionStart } from "../scripts/hooks/session-start.mjs";
 import { buildStopGatePrompt, evaluateStopReviewGate, parseStopReviewOutput } from "../scripts/hooks/stop-review-gate.mjs";
 
@@ -156,6 +156,7 @@ test("stop-review-gate hook fast-paths non-edit / continuation / disabled cases 
     );
 
     const capturedArgs = [];
+    let capturedStdin = "";
     const allowOut = evaluateStopReviewGate(
       { cwd: workspace, terminationReason: "NO_TOOL_CALL", transcriptPath: mutTranscript, conversationId: "c1" },
       {
@@ -163,8 +164,9 @@ test("stop-review-gate hook fast-paths non-edit / continuation / disabled cases 
         getConfigImpl: () => ({ stopReviewGate: true, sandboxMode: "danger-full-access" }),
         getAvailabilityImpl: () => ({ available: true }),
         resolveSandboxImpl: () => ({ sandbox: "danger-full-access", source: "config", warning: null }),
-        spawnSyncImpl: (_cmd, args) => {
+        spawnSyncImpl: (_cmd, args, opts) => {
           capturedArgs.push(...args);
+          capturedStdin = opts?.input ?? "";
           return { status: 0, stdout: JSON.stringify({ rawOutput: "ALLOW: looks good" }), stderr: "", error: null };
         }
       }
@@ -172,6 +174,8 @@ test("stop-review-gate hook fast-paths non-edit / continuation / disabled cases 
     assert.deepEqual(allowOut, {});
     assert.ok(capturedArgs.includes("--ephemeral"));
     assert.ok(capturedArgs.includes("stop-gate"));
+    assert.equal(capturedArgs.some((arg) => arg.includes("Edit foo")), false);
+    assert.match(capturedStdin, /Edit foo/);
     const realPrompt = buildStopGatePrompt(ROOT_DIR, {
       userRequest: "Edit foo",
       lastAssistantMessage: "Edited foo."
@@ -340,6 +344,28 @@ test("codex-companion.mjs CLI executes setup, status, task, and transfer with fa
     );
     assert.equal(hookStopFast.status, 0, hookStopFast.stderr);
     assert.deepEqual(JSON.parse(hookStopFast.stdout), {});
+
+    // Single positional prompt containing CLI-like tokens and quotes is NOT re-tokenized as flags
+    const literalPrompt = "investigate --write flag 'keep apostrophes'";
+    const prevPluginData = process.env.PLUGIN_DATA;
+    process.env.PLUGIN_DATA = dataDir;
+    try {
+      const litRes = spawnSync(
+        process.execPath,
+        [path.join(ROOT_DIR, "scripts", "codex-companion.mjs"), "task", literalPrompt],
+        { cwd: workspace, env, encoding: "utf8" }
+      );
+      assert.equal(litRes.status, 0, litRes.stderr);
+      const latestJob = listJobs(workspace)[0];
+      assert.equal(latestJob.write, false);
+      assert.equal(readJobFile(resolveJobFile(workspace, latestJob.id)).write, false);
+    } finally {
+      if (prevPluginData === undefined) {
+        delete process.env.PLUGIN_DATA;
+      } else {
+        process.env.PLUGIN_DATA = prevPluginData;
+      }
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

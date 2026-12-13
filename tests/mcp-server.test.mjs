@@ -7,8 +7,9 @@ import readline from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { loadBrokerSession, saveBrokerSession, sendBrokerShutdown } from "../lib/broker-lifecycle.mjs";
 import { createTempDir } from "../lib/fs.mjs";
-import { createMcpServer, MCP_TOOLS } from "../scripts/mcp-server.mjs";
+import { createMcpServer, MCP_TOOLS, shutdownTouchedWorkspaces } from "../scripts/mcp-server.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -96,11 +97,76 @@ test("mcp-server.mjs stdio subprocess responds to JSON-RPC and exits cleanly on 
 
     assert.equal(exitCode, 0);
     assert.equal(responses.length, 4);
-    assert.equal(responses[0].id, 1);
-    assert.equal(responses[1].result.tools.length, 8);
-    assert.equal(responses[2].result.isError, false);
-    assert.match(responses[2].result.content[0].text, /No jobs recorded yet/);
-    assert.equal(responses[3].error.code, -32700);
+    const byId = new Map(responses.filter((r) => r.id != null).map((r) => [r.id, r]));
+    assert.ok(byId.has(1));
+    assert.equal(byId.get(2).result.tools.length, 8);
+    assert.equal(byId.get(3).result.isError, false);
+    assert.match(byId.get(3).result.content[0].text, /No jobs recorded yet/);
+    assert.ok(responses.some((r) => r.error?.code === -32700));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mcp-server.mjs handles concurrent requests without blocking ping behind a slow tool call", async () => {
+  const dir = createTempDir("agy-mcp-concurrent-");
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const fakeCodex = path.join(binDir, "codex");
+  fs.writeFileSync(
+    fakeCodex,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("codex-cli 0.99.0"); process.exit(0); }
+if (args[0] === "app-server" && args[1] === "--help") { console.log("ok"); process.exit(0); }
+if (args[0] === "app-server") {
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    const msg = JSON.parse(line);
+    if (msg.id === undefined) return;
+    if (msg.method === "initialize") process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
+    else if (msg.method === "thread/start") process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "th-slow" } } }) + "\\n");
+    else if (msg.method === "thread/name/set") process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
+    else if (msg.method === "turn/start") {
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "turn-slow", status: "inProgress" } } }) + "\\n");
+        process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: "th-slow", turnId: "turn-slow", item: { type: "agentMessage", phase: "final_answer", text: "Slow done" } } }) + "\\n");
+        process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: "th-slow", turnId: "turn-slow", item: {}, turn: { id: "turn-slow", status: "completed" } } }) + "\\n");
+      }, 250);
+    }
+  });
+}
+`,
+    "utf8"
+  );
+  fs.chmodSync(fakeCodex, 0o755);
+
+  try {
+    const child = spawn(process.execPath, [path.join(ROOT_DIR, "scripts", "mcp-server.mjs")], {
+      cwd: ROOT_DIR,
+      env: { ...process.env, PLUGIN_DATA: dir, PATH: `${binDir}:${process.env.PATH}`, AGY_CODEX_SANDBOX: "danger-full-access" },
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    const order = [];
+    const rl = readline.createInterface({ input: child.stdout });
+    rl.on("line", (line) => {
+      if (line.trim()) {
+        order.push(JSON.parse(line));
+      }
+    });
+
+    const send = (obj) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "rescue", arguments: { cwd: dir, prompt: "slow" } } });
+    send({ jsonrpc: "2.0", id: 3, method: "ping" });
+    child.stdin.end();
+    const exitCode = await new Promise((resolve) => child.on("close", resolve));
+    rl.close();
+
+    assert.equal(exitCode, 0);
+    const ids = order.map((m) => m.id);
+    assert.ok(ids.indexOf(3) !== -1 && ids.indexOf(2) !== -1 && ids.indexOf(3) < ids.indexOf(2));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -158,6 +224,84 @@ rl.on("line", (line) => {
     assert.equal(fs.existsSync(socketPath), false);
     assert.equal(fs.existsSync(pidFile), false);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("app-server-broker.mjs defers shutdown for active clients, clears broker.json on idle, and never kills stale PID", async () => {
+  const dir = createTempDir("agy-broker-safe-");
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = path.join(dir, "plugin-data");
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const fakeCodex = path.join(binDir, "codex");
+  fs.writeFileSync(
+    fakeCodex,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { ok: true } }) + "\\n");
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(fakeCodex, 0o755);
+
+  const ws = path.join(dir, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const socketPath = path.join(dir, "broker.sock");
+  const pidFile = path.join(dir, "broker.pid");
+  const endpoint = `unix:${socketPath}`;
+  let holder = null;
+
+  try {
+    // 1. Stale broker.json with unrelated alive child PID: shutdownTouchedWorkspaces must NOT kill that PID
+    holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: "ignore" });
+    const staleSocket = path.join(dir, "missing.sock");
+    saveBrokerSession(ws, { endpoint: `unix:${staleSocket}`, pid: holder.pid, sessionDir: dir });
+    await shutdownTouchedWorkspaces(new Set([ws]));
+    assert.doesNotThrow(() => process.kill(holder.pid, 0));
+    assert.equal(loadBrokerSession(ws), null);
+    holder.kill("SIGTERM");
+    holder = null;
+
+    // 2. Live broker defers shutdown when another socket is connected and clears broker.json upon idle exit
+    const broker = spawn(
+      process.execPath,
+      [path.join(ROOT_DIR, "scripts", "app-server-broker.mjs"), "serve", "--endpoint", endpoint, "--cwd", ws, "--pid-file", pidFile, "--idle-timeout-ms", "120"],
+      { cwd: ws, env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` }, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    const deadline = Date.now() + 2000;
+    while (!fs.existsSync(socketPath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    saveBrokerSession(ws, { endpoint, pid: broker.pid, pidFile, sessionDir: dir });
+
+    const client2 = net.createConnection({ path: socketPath });
+    await new Promise((resolve) => client2.on("connect", resolve));
+
+    const deferredRes = await sendBrokerShutdown(endpoint);
+    assert.deepEqual(deferredRes, { ok: true, shutdown: false, deferred: true });
+    await shutdownTouchedWorkspaces(new Set([ws]));
+    assert.equal(loadBrokerSession(ws)?.endpoint, endpoint);
+
+    client2.end();
+    const exitCode = await new Promise((resolve) => broker.on("close", resolve));
+    assert.equal(exitCode, 0);
+    assert.equal(loadBrokerSession(ws), null);
+  } finally {
+    if (holder) {
+      holder.kill("SIGTERM");
+    }
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

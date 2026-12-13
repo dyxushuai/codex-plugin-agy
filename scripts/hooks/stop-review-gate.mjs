@@ -150,10 +150,11 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
   const spawnImpl = options.spawnSyncImpl ?? spawnSync;
   const result = spawnImpl(
     process.execPath,
-    [companionScript, "task", "--json", "--ephemeral", "--job-kind", "stop-gate", "--sandbox", sandboxPolicy.sandbox, prompt],
+    [companionScript, "task", "--json", "--ephemeral", "--job-kind", "stop-gate", "--sandbox", sandboxPolicy.sandbox],
     {
       cwd: workspaceRoot,
       env: childEnv,
+      input: prompt,
       encoding: "utf8",
       timeout: STOP_REVIEW_TIMEOUT_MS
     }

@@ -135,8 +135,20 @@ test("session-context.mjs records per-session and active-session metadata", () =
     const fromEnv = resolveSessionContext(workspace, { AGY_CODEX_SESSION_ID: "conv-1" });
     assert.equal(fromEnv?.transcriptPath, "/tmp/t1.jsonl");
 
-    // Known session ID with missing record MUST return null (never cross-leak conv-2)
-    assert.equal(resolveSessionContext(workspace, { AGY_CODEX_SESSION_ID: "missing-conv" }), null);
+    // Known session ID with missing record or missing transcriptPath MUST fail closed and block ambient env fallback
+    const missingExplicit = resolveSessionContext(workspace, { AGY_CODEX_SESSION_ID: "missing-conv" });
+    assert.equal(missingExplicit?.unavailable, true);
+    assert.equal(missingExplicit?.reason, "missing-session");
+
+    recordSessionContext(workspace, {
+      conversationId: "conv-no-transcript",
+      transcriptPath: null,
+      workspacePaths: [workspace]
+    });
+    const noTranscriptExplicit = resolveSessionContext(workspace, { AGY_CODEX_SESSION_ID: "conv-no-transcript" });
+    assert.equal(noTranscriptExplicit?.unavailable, true);
+    assert.equal(noTranscriptExplicit?.reason, "missing-transcript-path");
+    fs.unlinkSync(path.join(resolveStateDir(workspace), "sessions", "conv-no-transcript.json"));
 
     // Unknown session ID with multiple sessions (even mixed-age) MUST flag ambiguity
     const conv1File = path.join(path.dirname(fromEnv.transcriptPath));
@@ -157,16 +169,30 @@ test("session-context.mjs records per-session and active-session metadata", () =
     assert.equal(corruptAmbiguous?.ambiguous, true);
     assert.equal(corruptAmbiguous?.unreadableCount, 1);
 
-    // Corrupt explicitly selected session MUST return ambiguous and block ambient env fallback
+    // Corrupt or unavailable explicitly selected session MUST block ambient env fallback unless --source passed
     const explicitCorrupt = resolveSessionContext(workspace, { AGY_CODEX_SESSION_ID: "conv-corrupt" });
     assert.equal(explicitCorrupt?.ambiguous, true);
     assert.equal(explicitCorrupt?.reason, "corrupt-session");
     const prevAmbient = process.env.AGY_CODEX_TRANSCRIPT_PATH;
+    const explicitSourceFile = path.join(dir, "explicit-source.jsonl");
+    fs.writeFileSync(explicitSourceFile, "{}\n", "utf8");
     process.env.AGY_CODEX_TRANSCRIPT_PATH = "/tmp/unrelated-ambient.jsonl";
     try {
       assert.throws(
         () => resolveTransferSource(workspace, { sessionContext: explicitCorrupt }),
         /Cannot uniquely identify the current Antigravity session.*--source/
+      );
+      assert.throws(
+        () => resolveTransferSource(workspace, { sessionContext: missingExplicit }),
+        /Cannot resolve transcript for session "missing-conv".*--source/
+      );
+      assert.throws(
+        () => resolveTransferSource(workspace, { sessionContext: noTranscriptExplicit }),
+        /Cannot resolve transcript for session "conv-no-transcript".*--source/
+      );
+      assert.equal(
+        resolveTransferSource(workspace, { source: explicitSourceFile, sessionContext: noTranscriptExplicit }).path,
+        fs.realpathSync(explicitSourceFile)
       );
     } finally {
       if (prevAmbient === undefined) {
