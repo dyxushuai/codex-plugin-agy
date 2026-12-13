@@ -140,6 +140,42 @@ export const MCP_TOOLS = [
   }
 ];
 
+const MCP_TOOL_MAP = new Map(MCP_TOOLS.map((tool) => [tool.name, tool]));
+const MCP_SHUTDOWN_DRAIN_MS = 3000;
+
+function validateToolArguments(toolDef, rawArgs) {
+  const input = rawArgs === undefined || rawArgs === null ? {} : rawArgs;
+  if (typeof input !== "object" || Array.isArray(input)) {
+    throw new Error(`Invalid arguments for tool "${toolDef.name}": expected an object.`);
+  }
+  const properties = toolDef.inputSchema?.properties ?? {};
+  const sanitized = {};
+  for (const [key, spec] of Object.entries(properties)) {
+    if (!Object.hasOwn(input, key) || input[key] === undefined) {
+      continue;
+    }
+    const val = input[key];
+    if (spec.type === "boolean" && typeof val !== "boolean") {
+      throw new Error(`Invalid argument "${key}" for tool "${toolDef.name}": expected boolean, got ${typeof val}.`);
+    }
+    if (spec.type === "string") {
+      if (typeof val !== "string") {
+        throw new Error(`Invalid argument "${key}" for tool "${toolDef.name}": expected string, got ${typeof val}.`);
+      }
+      if (Array.isArray(spec.enum) && !spec.enum.includes(val)) {
+        throw new Error(
+          `Invalid argument "${key}" for tool "${toolDef.name}": "${val}" must be one of ${spec.enum.join(", ")}.`
+        );
+      }
+    }
+    if (spec.type === "number" && (typeof val !== "number" || !Number.isFinite(val))) {
+      throw new Error(`Invalid argument "${key}" for tool "${toolDef.name}": expected finite number.`);
+    }
+    sanitized[key] = val;
+  }
+  return sanitized;
+}
+
 function buildJsonRpcResponse(id, result) {
   return { jsonrpc: "2.0", id, result };
 }
@@ -165,8 +201,17 @@ export function createMcpServer({
   },
   onWorkspaceTouched = null
 } = {}) {
-  async function dispatchToolCall(name, args = {}) {
+  const activeControllers = new Map();
+
+  function cancelAll(reason = "MCP server shutting down.") {
+    for (const controller of activeControllers.values()) {
+      controller.abort(new Error(reason));
+    }
+  }
+
+  async function dispatchToolCall(name, args = {}, options = {}) {
     const fn = actions[name];
+    const toolDef = MCP_TOOL_MAP.get(name);
     if (!fn) {
       return {
         content: [{ type: "text", text: `Unknown tool: ${name}` }],
@@ -174,11 +219,14 @@ export function createMcpServer({
       };
     }
 
-    const effectiveCwd = args?.cwd ? path.resolve(process.cwd(), String(args.cwd)) : process.cwd();
-    onWorkspaceTouched?.(resolveWorkspaceRoot(effectiveCwd));
-
     try {
-      const outcome = await fn({ ...args, cwd: effectiveCwd });
+      const validatedArgs = toolDef ? validateToolArguments(toolDef, args) : (args ?? {});
+      const effectiveCwd = validatedArgs.cwd ? path.resolve(process.cwd(), validatedArgs.cwd) : process.cwd();
+      onWorkspaceTouched?.(resolveWorkspaceRoot(effectiveCwd));
+      const callArgs = options.signal
+        ? { ...validatedArgs, cwd: effectiveCwd, signal: options.signal }
+        : { ...validatedArgs, cwd: effectiveCwd };
+      const outcome = await fn(callArgs);
       return {
         content: [{ type: "text", text: outcome.rendered ?? "" }],
         structuredContent: outcome.payload,
@@ -200,7 +248,10 @@ export function createMcpServer({
     const { id, method, params } = message;
 
     if (id === undefined) {
-      // Notification (e.g. notifications/initialized, notifications/cancelled): no response.
+      if (method === "notifications/cancelled" && params?.requestId !== undefined) {
+        const controller = activeControllers.get(params.requestId);
+        controller?.abort(new Error(params.reason || "Request cancelled by MCP client."));
+      }
       return null;
     }
 
@@ -226,8 +277,14 @@ export function createMcpServer({
         if (typeof toolName !== "string" || !toolName) {
           return buildJsonRpcError(id, -32602, "Missing tool name.");
         }
-        const toolResult = await dispatchToolCall(toolName, params?.arguments ?? {});
-        return buildJsonRpcResponse(id, toolResult);
+        const controller = new AbortController();
+        activeControllers.set(id, controller);
+        try {
+          const toolResult = await dispatchToolCall(toolName, params?.arguments, { signal: controller.signal });
+          return buildJsonRpcResponse(id, toolResult);
+        } finally {
+          activeControllers.delete(id);
+        }
       }
 
       default:
@@ -235,7 +292,7 @@ export function createMcpServer({
     }
   }
 
-  return { handleMessage };
+  return { handleMessage, cancelAll };
 }
 
 export async function shutdownTouchedWorkspaces(workspaces, options = {}) {
@@ -273,7 +330,7 @@ function writeMessage(msg) {
 
 function runStdioServer() {
   const touchedWorkspaces = new Set();
-  const { handleMessage } = createMcpServer({
+  const { handleMessage, cancelAll } = createMcpServer({
     onWorkspaceTouched(workspaceRoot) {
       if (workspaceRoot) {
         touchedWorkspaces.add(workspaceRoot);
@@ -284,18 +341,32 @@ function runStdioServer() {
   let shuttingDown = false;
   const activeRequests = new Set();
 
-  async function shutdownAndExit(code = 0) {
+  async function shutdownAndExit(code = 0, { cancelActive = false } = {}) {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
+    let drainTimer = null;
     try {
-      await Promise.allSettled([...activeRequests]);
+      if (cancelActive) {
+        cancelAll("MCP server shutting down.");
+        await Promise.race([
+          Promise.allSettled([...activeRequests]),
+          new Promise((resolve) => {
+            drainTimer = setTimeout(resolve, MCP_SHUTDOWN_DRAIN_MS);
+          })
+        ]);
+      } else {
+        await Promise.allSettled([...activeRequests]);
+      }
       await shutdownTouchedWorkspaces(touchedWorkspaces).catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
         process.stderr.write(`[codex-mcp] Shutdown cleanup error: ${message}\n`);
       });
     } finally {
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+      }
       process.exit(code);
     }
   }
@@ -326,15 +397,15 @@ function runStdioServer() {
   });
 
   rl.on("close", () => {
-    void shutdownAndExit(0);
+    void shutdownAndExit(0, { cancelActive: false });
   });
 
   process.on("SIGTERM", () => {
-    void shutdownAndExit(0);
+    void shutdownAndExit(0, { cancelActive: true });
   });
 
   process.on("SIGINT", () => {
-    void shutdownAndExit(0);
+    void shutdownAndExit(0, { cancelActive: true });
   });
 }
 
