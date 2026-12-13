@@ -147,11 +147,12 @@ test("transcript.mjs extracts last AGY turn, mutating status, bounded transfer h
         resolveTransferSource(dir, {
           sessionContext: {
             ambiguous: true,
-            candidates: [{ conversationId: "conv-1" }, { conversationId: "conv-2" }]
+            unreadableCount: 1,
+            candidates: [{ conversationId: "conv-1" }]
           },
           claudeProjectsDir: claudeDir
         }),
-      /Multiple Antigravity sessions exist.*--source/
+      /Cannot uniquely identify the current Antigravity session.*1 unreadable record.*--source/
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

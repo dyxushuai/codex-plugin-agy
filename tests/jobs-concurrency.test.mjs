@@ -10,7 +10,7 @@ import { createTempDir } from "../lib/fs.mjs";
 import { enqueueBackgroundJob, findLatestResumableTaskJob } from "../lib/job-runner.mjs";
 import { runCommandChecked, verifyWorkerProcess } from "../lib/process.mjs";
 import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
-import { loadState, MAX_JOBS, resolveJobFile, resolveStateDir, upsertJob, writeJobFile } from "../lib/state.mjs";
+import { loadState, MAX_JOBS, resolveJobFile, resolveStateDir, upsertJob, withStateLock, writeJobFile } from "../lib/state.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -156,27 +156,30 @@ test("actionCancel never kills foreground host process and verifies background w
     );
     assert.equal(killed, false);
 
-    // verifyWorkerProcess cmdline check (Linux)
+    // verifyWorkerProcess cmdline check (Linux strict argv0 + flags)
     const cmdFile = path.join(dir, "cmdline");
-    fs.writeFileSync(cmdFile, ["node", "/repo/scripts/codex-companion.mjs", "task-worker", "--job-id", "bg-job-2"].join("\0"));
+    fs.writeFileSync(cmdFile, ["node", "--no-warnings", "/repo/scripts/codex-companion.mjs", "task-worker", "--cwd", "/ws", "--job-id", "bg-job-2"].join("\0"));
     assert.equal(verifyWorkerProcess(4242, "bg-job-2", { platform: "linux", procCmdlinePath: cmdFile }).verified, true);
     assert.equal(verifyWorkerProcess(4242, "other-job", { platform: "linux", procCmdlinePath: cmdFile }).reason, "pid-reused");
 
-    // Non-Linux (darwin ps verification + win32 fail-closed)
-    assert.equal(
-      verifyWorkerProcess(4242, "bg-job-2", {
-        platform: "darwin",
-        runCommandImpl: () => ({ status: 0, stdout: "node /repo/scripts/codex-companion.mjs task-worker --job-id bg-job-2\n", error: null })
-      }).verified,
-      true
-    );
-    assert.equal(
-      verifyWorkerProcess(4242, "other-job", {
-        platform: "darwin",
-        runCommandImpl: () => ({ status: 0, stdout: "node /repo/scripts/codex-companion.mjs task-worker --job-id bg-job-2\n", error: null })
-      }).reason,
-      "pid-reused"
-    );
+    // Reject unrelated executables or shell wrappers containing worker invocation as text
+    const lessCmdFile = path.join(dir, "cmdline-less");
+    fs.writeFileSync(lessCmdFile, ["less", "/repo/scripts/codex-companion.mjs", "task-worker", "--job-id", "bg-job-2"].join("\0"));
+    assert.equal(verifyWorkerProcess(4242, "bg-job-2", { platform: "linux", procCmdlinePath: lessCmdFile }).verified, false);
+
+    const shCmdFile = path.join(dir, "cmdline-sh");
+    fs.writeFileSync(shCmdFile, ["sh", "-c", "node /repo/scripts/codex-companion.mjs task-worker --job-id bg-job-2"].join("\0"));
+    assert.equal(verifyWorkerProcess(4242, "bg-job-2", { platform: "linux", procCmdlinePath: shCmdFile }).verified, false);
+
+    // Non-Linux (darwin and win32 both fail closed when alive)
+    const darwinAlive = verifyWorkerProcess(4242, "bg-job-2", {
+      platform: "darwin",
+      killImpl: () => {}
+    });
+    assert.equal(darwinAlive.alive, true);
+    assert.equal(darwinAlive.verified, false);
+    assert.equal(darwinAlive.reason, "identity-unverifiable-on-platform");
+
     const winAlive = verifyWorkerProcess(4242, "bg-job-2", {
       platform: "win32",
       killImpl: () => {}
@@ -287,6 +290,26 @@ test("cancelled queued job cannot execute in actionRunWorker and raced spawn is 
       }
     });
     assert.equal(killedPid, 77777);
+
+    // Worker claims job & publishes PID during interruptFn await -> actionCancel re-reads fresh PID and terminates it
+    const job3 = { ...job, id: "task-q-cancel-3" };
+    writeJobFile(workspace, job3.id, { ...job3, status: "running", phase: "starting", workerPid: null, pid: null, threadId: "th-3", turnId: "turn-3", request });
+    upsertJob(workspace, { ...job3, status: "running", phase: "starting", workerPid: null, pid: null, threadId: "th-3", turnId: "turn-3" });
+    let killedLatePid = null;
+    await actionCancel({
+      cwd: workspace,
+      jobId: job3.id,
+      interruptFn: async () => {
+        upsertJob(workspace, { id: job3.id, workerPid: 88888, pid: 88888 });
+        writeJobFile(workspace, job3.id, { ...job3, status: "running", workerPid: 88888, pid: 88888 });
+        return { attempted: true, interrupted: false, detail: "busy" };
+      },
+      verifyWorkerFn: (pid) => ({ alive: pid === 88888, verified: pid === 88888 }),
+      terminateFn: (pid) => {
+        killedLatePid = pid;
+      }
+    });
+    assert.equal(killedLatePid, 88888);
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
@@ -329,6 +352,18 @@ test("state.mjs recovers concurrent dead stale locks and empty crash lockfiles s
     fs.utimesSync(lockPath, oldTime, oldTime);
     upsertJob(workspace, { id: "after-empty-lock", status: "completed" });
     assert.ok(loadState(workspace).jobs.some((j) => j.id === "after-empty-lock"));
+
+    // Live reclaim guard held by an active PID is NOT stolen even if old
+    const guardPath = `${lockPath}.reclaim.tok-dead-guard`;
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999997, createdAt: Date.now() - 60000, token: "dead-guard" }), "utf8");
+    fs.writeFileSync(guardPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() - 60000, token: "live-reclaimer" }), "utf8");
+    assert.throws(
+      () => withStateLock(workspace, () => {}, { timeoutMs: 80, staleMs: 100 }),
+      /Timed out waiting for state lock/
+    );
+    assert.equal(fs.existsSync(guardPath), true);
+    fs.unlinkSync(guardPath);
+    fs.unlinkSync(lockPath);
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;

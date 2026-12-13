@@ -147,6 +147,13 @@ test("session-context.mjs records per-session and active-session metadata", () =
     const ambiguous = resolveSessionContext(workspace, {});
     assert.equal(ambiguous?.ambiguous, true);
     assert.equal(ambiguous?.candidates?.length, 2);
+
+    // Corrupt session file alongside 1 valid session record MUST still flag ambiguity
+    fs.unlinkSync(path.join(sessionsDir, "conv-2.json"));
+    fs.writeFileSync(path.join(sessionsDir, "conv-corrupt.json"), "{not valid json", "utf8");
+    const corruptAmbiguous = resolveSessionContext(workspace, {});
+    assert.equal(corruptAmbiguous?.ambiguous, true);
+    assert.equal(corruptAmbiguous?.unreadableCount, 1);
     void conv1File;
   } finally {
     if (prevPluginData === undefined) {
