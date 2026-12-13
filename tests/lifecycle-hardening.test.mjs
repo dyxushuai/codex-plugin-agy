@@ -119,7 +119,7 @@ test("MCP validation rejects write:'false', cancellation aborts turn, and stop g
   }
 });
 
-test("broker interrupts orphaned turns and blocks stale response from reclaiming new stream ownership", async () => {
+test("broker interrupts orphaned turns and blocks stale response from reclaiming new stream ownership", { timeout: 15000 }, async () => {
   const dir = createTempDir("agy-broker-orphan-");
   const binDir = path.join(dir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
@@ -179,15 +179,16 @@ rl.on("line", (line) => {
         let buf = "";
         const onData = (chunk) => {
           buf += chunk;
-          const idx = buf.indexOf("\n");
-          if (idx === -1) return;
-          const line = buf.slice(0, idx).trim();
-          buf = buf.slice(idx + 1);
-          if (!line) return;
-          const parsed = JSON.parse(line);
-          if (parsed.id === id) {
-            sock.off("data", onData);
-            resolve(parsed);
+          for (let idx = buf.indexOf("\n"); idx !== -1; idx = buf.indexOf("\n")) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line) continue;
+            const parsed = JSON.parse(line);
+            if (parsed.id === id) {
+              sock.off("data", onData);
+              resolve(parsed);
+              return;
+            }
           }
         };
         sock.on("data", onData);
