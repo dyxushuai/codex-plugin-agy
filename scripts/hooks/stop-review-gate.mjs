@@ -23,7 +23,7 @@ const FALLBACK_STOP_GATE_PROMPT = [
   "Only review direct code edits made in the immediately previous turn.",
   "Return ALLOW immediately if no blocking issues remain in those edits.",
   "",
-  "{{LAST_RESPONSE_BLOCK}}",
+  "{{ASSISTANT_RESPONSE_BLOCK}}",
   "</task>",
   "",
   "Return your first line as either:",
@@ -57,12 +57,7 @@ export function buildStopGatePrompt(rootDir, { userRequest = "", lastAssistantMe
   const responseBlock = parts.join("\n\n");
 
   return interpolateTemplate(template, {
-    LAST_RESPONSE_BLOCK: responseBlock,
-    ANTIGRAVITY_RESPONSE_BLOCK: responseBlock,
-    CLAUDE_RESPONSE_BLOCK: responseBlock,
-    RESPONSE_BLOCK: responseBlock,
-    USER_REQUEST: userRequest,
-    ASSISTANT_MESSAGE: lastAssistantMessage
+    ASSISTANT_RESPONSE_BLOCK: responseBlock
   });
 }
 
@@ -155,7 +150,7 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
   const spawnImpl = options.spawnSyncImpl ?? spawnSync;
   const result = spawnImpl(
     process.execPath,
-    [companionScript, "task", "--json", "--sandbox", sandboxPolicy.sandbox, prompt],
+    [companionScript, "task", "--json", "--ephemeral", "--job-kind", "stop-gate", "--sandbox", sandboxPolicy.sandbox, prompt],
     {
       cwd: workspaceRoot,
       env: childEnv,
