@@ -112,7 +112,12 @@ test("mcp-server.mjs stdio subprocess responds to JSON-RPC and exits cleanly on 
     send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
     send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-    send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "status", arguments: { cwd: dir } } });
+    send({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "status", arguments: { cwd: dir, sessionId: "mcp-sub-test" } }
+    });
     child.stdin.write("{broken json\n");
     const responses = await pending;
     const [exitCode] = await closed;

@@ -7,10 +7,23 @@ import { isMainModule } from "../../lib/fs.mjs";
 import { recordSessionContext, resolveSessionContext } from "../../lib/session-context.mjs";
 import { resolveWorkspaceRoot } from "../../lib/workspace.mjs";
 
+function requiresBoundSession(toolName, args = {}) {
+  if (toolName === "mcp_codex_companion_result" || toolName === "mcp_codex_companion_cancel") return true;
+  if (toolName === "mcp_codex_companion_status") return !args.all;
+  if (toolName === "mcp_codex_companion_rescue") return Boolean(args.resume);
+  return false;
+}
+
 export function evaluatePreToolSession(input = {}) {
   const { conversationId, transcriptPath, workspacePaths, toolCall } = input;
   const args = toolCall?.args ?? {};
   const hostSessionId = typeof conversationId === "string" ? conversationId.trim() : "";
+  if (!hostSessionId && requiresBoundSession(toolCall?.name, args)) {
+    return {
+      decision: "deny",
+      reason: "Missing Antigravity conversationId for session-scoped Codex tool."
+    };
+  }
   const overwrite = {};
   if (hostSessionId) {
     const cwd = input.cwd || workspacePaths?.[0] || process.cwd();
@@ -38,6 +51,8 @@ if (isMainModule(process.argv[1], import.meta.url)) {
     process.stdout.write(`${JSON.stringify(evaluatePreToolSession(input))}\n`);
   } catch (error) {
     process.stderr.write(`${error.message}\n`);
-    process.stdout.write('{"decision":"allow"}\n');
+    process.stdout.write(
+      `${JSON.stringify({ decision: "deny", reason: "Failed to bind Antigravity conversation sessionId." })}\n`
+    );
   }
 }

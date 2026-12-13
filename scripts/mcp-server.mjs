@@ -21,7 +21,7 @@ import {
   sendBrokerShutdown
 } from "../lib/broker-lifecycle.mjs";
 import { isMainModule } from "../lib/fs.mjs";
-import { runWithSessionContext } from "../lib/session-context.mjs";
+import { getSessionId, runWithSessionContext } from "../lib/session-context.mjs";
 import { resolveWorkspaceRoot } from "../lib/workspace.mjs";
 
 const PLUGIN_MANIFEST = JSON.parse(
@@ -150,6 +150,13 @@ export const MCP_TOOLS = [
 ];
 
 const MCP_TOOL_MAP = new Map(MCP_TOOLS.map((tool) => [tool.name, tool]));
+
+function requiresMcpSessionId(name, args = {}) {
+  if (name === "result" || name === "cancel") return true;
+  if (name === "status") return !args.all;
+  if (name === "rescue") return Boolean(args.resume);
+  return false;
+}
 const MCP_SHUTDOWN_DRAIN_MS = 3000;
 // Leave time for direct app-server close (50 ms EOF + 500 ms TERM + 200 ms KILL).
 const MCP_ESCALATION_DRAIN_MS = 1000;
@@ -240,6 +247,11 @@ export function createMcpServer({
 
     try {
       const { sessionId, transcriptPath, ...validatedArgs } = toolDef ? validateToolArguments(toolDef, args) : (args ?? {});
+      if (requiresMcpSessionId(name, validatedArgs) && !(sessionId ?? getSessionId())) {
+        throw new Error(
+          `Missing conversation sessionId for MCP tool "${name}". Ensure the PreToolUse session hook is enabled or pass sessionId explicitly (or all: true for status).`
+        );
+      }
       const effectiveCwd = validatedArgs.cwd ? path.resolve(process.cwd(), validatedArgs.cwd) : process.cwd();
       onWorkspaceTouched?.(resolveWorkspaceRoot(effectiveCwd));
       const callArgs = options.signal
@@ -317,7 +329,7 @@ export function createMcpServer({
 export async function shutdownTouchedWorkspaces(workspaces, options = {}) {
   for (const workspaceRoot of workspaces) {
     try {
-      const brokerSession = loadBrokerSession(workspaceRoot);
+      const brokerSession = loadBrokerSession(workspaceRoot, options.env);
       if (!brokerSession?.endpoint) {
         continue;
       }
@@ -331,7 +343,7 @@ export async function shutdownTouchedWorkspaces(workspaces, options = {}) {
       if (!res.shutdown && !res.stale) {
         continue;
       }
-      await cleanupBrokerSessionIfMatching(workspaceRoot, brokerSession, options.lockOptions);
+      await cleanupBrokerSessionIfMatching(workspaceRoot, brokerSession, { ...options.lockOptions, env: options.env });
     } catch (error) {
       if (options.onError) {
         options.onError(workspaceRoot, error);
