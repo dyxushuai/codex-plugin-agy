@@ -52,7 +52,8 @@ test("git.mjs resolves working-tree and branch review targets and collects inlin
     assert.match(wtCtx.content, /b\.js/);
 
     // Untracked symlink pointing outside repository must be skipped and never disclose external contents
-    const outsideSecret = path.join(path.dirname(repoDir), "secret-outside.txt");
+    const outsideDir = createTempDir("agy-outside-");
+    const outsideSecret = path.join(outsideDir, "secret-outside.txt");
     fs.writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE_TOKEN\n", "utf8");
     const symPath = path.join(repoDir, "leak.txt");
     try {
@@ -64,9 +65,7 @@ test("git.mjs resolves working-tree and branch review targets and collects inlin
       if (fs.existsSync(symPath)) {
         fs.unlinkSync(symPath);
       }
-      if (fs.existsSync(outsideSecret)) {
-        fs.unlinkSync(outsideSecret);
-      }
+      fs.rmSync(outsideDir, { recursive: true, force: true });
     }
 
     // Large untracked files count toward diffBytes and force self-collect

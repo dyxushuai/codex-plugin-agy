@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { parseArgs, splitRawArgumentString } from "../lib/args.mjs";
-import { createTempDir, readJsonFile, writeJsonAtomic } from "../lib/fs.mjs";
+import { createTempDir, ensurePrivateDir, migrateLegacyWorkspaceState, readJsonFile, verifyTrustedDir, writeJsonAtomic } from "../lib/fs.mjs";
 import {
   probeBwrapSupport,
   readCodexConfigSandboxMode,
@@ -20,6 +20,7 @@ import {
   listJobs,
   loadState,
   MAX_JOBS,
+  resolveFallbackParent,
   resolveJobFile,
   resolveJobLogFile,
   resolveStateDir,
@@ -368,4 +369,101 @@ test("sandbox.mjs probes bwrap, reads codex config.toml, and enforces fallback v
       }),
     /\/codex:setup --sandbox danger-full-access/
   );
+});
+
+test("state paths reject symlinked roots on read/write and safely migrate trusted legacy state", () => {
+  const dir = createTempDir("agy-trust-migrate-");
+  const prevPluginData = process.env.PLUGIN_DATA;
+
+  try {
+    const workspace = path.join(dir, "ws");
+    fs.mkdirSync(workspace, { recursive: true });
+
+    // 1. Symlinked root throws on reads (loadState / getConfig / resolveSessionContext) and writes
+    const evilTarget = path.join(dir, "evil-target");
+    fs.mkdirSync(evilTarget, { recursive: true });
+    const symlinkDataDir = path.join(dir, "sym-data");
+    fs.mkdirSync(path.dirname(symlinkDataDir), { recursive: true });
+    fs.symlinkSync(evilTarget, symlinkDataDir);
+    // Point PLUGIN_DATA to parent so resolveStateRoot is the symlink `state`
+    const holderDir = path.join(dir, "holder");
+    fs.mkdirSync(holderDir, { recursive: true });
+    fs.symlinkSync(evilTarget, path.join(holderDir, "state"));
+    process.env.PLUGIN_DATA = holderDir;
+
+    assert.throws(() => verifyTrustedDir(path.join(holderDir, "state"), { verifyOwner: true }), /non-directory state path/);
+    assert.throws(() => loadState(workspace), /non-directory state path/);
+    assert.throws(() => getConfig(workspace), /non-directory state path/);
+    assert.throws(() => resolveSessionContext(workspace), /non-directory state path/);
+    assert.throws(() => ensurePrivateDir(path.join(holderDir, "state"), { verifyOwner: true }), /non-directory state path/);
+
+    // 2. Trusted legacy state migrates stopReviewGate + active jobs; symlinked legacy skips safely
+    const targetParent = path.join(dir, "new-parent");
+    const targetRoot = path.join(targetParent, "state");
+    const targetStateDir = path.join(targetRoot, "ws-hash");
+    const legacyParent = path.join(dir, "legacy-parent");
+    const legacyStateDir = path.join(legacyParent, "state", "ws-hash");
+    fs.mkdirSync(path.join(legacyStateDir, "jobs"), { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyStateDir, "state.json"),
+      JSON.stringify({
+        version: 1,
+        config: { stopReviewGate: true, sandboxMode: "workspace-write" },
+        jobs: [{ id: "active-legacy", status: "running" }]
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(legacyStateDir, "jobs", "active-legacy.json"),
+      JSON.stringify({ id: "active-legacy", status: "running", summary: "migrated" }),
+      "utf8"
+    );
+
+    const migrated = migrateLegacyWorkspaceState({
+      legacyParent,
+      legacyStateDir,
+      targetParent,
+      targetStateRoot: targetRoot,
+      targetStateDir
+    });
+    assert.equal(migrated.migrated, true);
+    const copiedState = readJsonFile(path.join(targetStateDir, "state.json"));
+    assert.equal(copiedState.config.stopReviewGate, true);
+    assert.equal(copiedState.jobs[0].id, "active-legacy");
+    assert.equal(readJsonFile(path.join(targetStateDir, "jobs", "active-legacy.json")).summary, "migrated");
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(targetParent).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(targetStateDir, "state.json")).mode & 0o777, 0o600);
+    }
+
+    // Untrusted symlinked legacy parent is skipped with warning without throwing
+    const badTarget = path.join(dir, "bad-target");
+    const badLegacyParent = path.join(dir, "sym-legacy-parent");
+    const badDestDir = path.join(dir, "dest-unused");
+    fs.mkdirSync(badTarget, { recursive: true });
+    fs.symlinkSync(badTarget, badLegacyParent);
+    let warned = false;
+    const skipped = migrateLegacyWorkspaceState({
+      legacyParent: badLegacyParent,
+      legacyStateDir: path.join(badLegacyParent, "state", "ws-hash"),
+      targetParent: badDestDir,
+      targetStateRoot: path.join(badDestDir, "state"),
+      targetStateDir: path.join(badDestDir, "state", "ws-hash"),
+      onWarning: () => {
+        warned = true;
+      }
+    });
+    assert.equal(skipped.migrated, false);
+    assert.equal(skipped.untrusted, true);
+    assert.equal(warned, true);
+    assert.equal(fs.existsSync(path.join(badDestDir, "state", "ws-hash", "state.json")), false);
+    void resolveFallbackParent;
+  } finally {
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

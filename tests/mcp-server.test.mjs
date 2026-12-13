@@ -637,10 +637,12 @@ rl.on("line", (line) => {
     assert.notEqual(brokerExit, 0);
     assert.equal(loadBrokerSession(wsBroker), null);
 
-    // 2. Adversarial review returning malformed JSON fails with exitStatus: 1 and retains rawOutput/parseError
+    // 2. Adversarial review returning malformed JSON, empty output, falsy primitives, or invalid schema fails cleanly
+    const badOutputsFile = path.join(dir, "bad-output.txt");
     fs.writeFileSync(
       crashCodex,
       `#!/usr/bin/env node
+import fs from "node:fs";
 import readline from "node:readline";
 const args = process.argv.slice(2);
 if (args[0] === "--version") { console.log("codex-cli 0.99.0"); process.exit(0); }
@@ -653,8 +655,9 @@ if (args[0] === "app-server") {
     if (msg.method === "initialize") process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
     else if (msg.method === "thread/start") process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "th-bad" } } }) + "\\n");
     else if (msg.method === "turn/start") {
+      const text = fs.readFileSync(${JSON.stringify(badOutputsFile)}, "utf8");
       process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "turn-bad", status: "inProgress" } } }) + "\\n");
-      process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: "th-bad", turnId: "turn-bad", item: { type: "agentMessage", phase: "final_answer", text: "{bad json" } } }) + "\\n");
+      process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: "th-bad", turnId: "turn-bad", item: { type: "agentMessage", phase: "final_answer", text } } }) + "\\n");
       process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: "th-bad", turn: { id: "turn-bad", status: "completed" } } }) + "\\n");
     }
   });
@@ -675,11 +678,20 @@ if (args[0] === "app-server") {
     process.env.PATH = `${binDir}:${prevPath}`;
     process.env.AGY_CODEX_SANDBOX = "danger-full-access";
     delete process.env.AGY_CODEX_APP_SERVER_ENDPOINT;
-    const reviewOutcome = await actionAdversarialReview({ cwd: wsReview, scope: "working-tree" });
-    assert.equal(reviewOutcome.exitStatus, 1);
-    assert.equal(reviewOutcome.payload.rawOutput, "{bad json");
-    assert.ok(reviewOutcome.payload.parseError);
-    assert.equal(listJobs(wsReview)[0].status, "failed");
+    for (const rawText of [
+      "{bad json",
+      "",
+      "null",
+      "false",
+      JSON.stringify({ verdict: "ship", summary: "ok", findings: [null], next_steps: [] })
+    ]) {
+      fs.writeFileSync(badOutputsFile, rawText, "utf8");
+      const reviewOutcome = await actionAdversarialReview({ cwd: wsReview, scope: "working-tree" });
+      assert.equal(reviewOutcome.exitStatus, 1, `Expected exitStatus 1 for ${JSON.stringify(rawText)}`);
+      assert.equal(reviewOutcome.payload.rawOutput, rawText);
+      assert.ok(typeof reviewOutcome.payload.parseError === "string" && reviewOutcome.payload.parseError.trim().length > 0);
+      assert.equal(listJobs(wsReview)[0].status, "failed");
+    }
     await shutdownTouchedWorkspaces(new Set([wsReview]));
   } finally {
     process.env.PATH = prevPath;

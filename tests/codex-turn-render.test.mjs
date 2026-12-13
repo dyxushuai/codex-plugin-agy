@@ -9,6 +9,7 @@ import {
   extractReasoningSections
 } from "../lib/codex-turn.mjs";
 import { parseStructuredOutput, SERVICE_NAME } from "../lib/codex.mjs";
+import { validateReviewResultShape } from "../lib/review-prompts.mjs";
 import {
   renderCancelReport,
   renderNativeReviewResult,
@@ -145,16 +146,32 @@ test("render.mjs formats setup sandbox warnings, adversarial findings, and Antig
       verdict: "needs-attention",
       summary: "Found race condition.",
       findings: [
-        { severity: "low", title: "Minor", body: "Low issue", file: "a.mjs", line_start: 2, line_end: 2 },
-        { severity: "critical", title: "Race", body: "Critical race", file: "b.mjs", line_start: 10, line_end: 15, recommendation: "Use atomic rename" }
+        { severity: "low", title: "Minor", body: "Low issue", file: "a.mjs", line_start: 2, line_end: 2, confidence: 0.5, recommendation: "" },
+        { severity: "critical", title: "Race", body: "Critical race", file: "b.mjs", line_start: 10, line_end: 15, confidence: 0.9, recommendation: "Use atomic rename" }
       ],
       next_steps: ["Fix b.mjs"]
     })
   );
+  assert.equal(validateReviewResultShape(parsed.parsed), null);
   const reviewText = renderReviewResult(parsed, { reviewLabel: "Adversarial Review", targetLabel: "working tree diff" });
   const criticalIdx = reviewText.indexOf("[critical]");
   const lowIdx = reviewText.indexOf("[low]");
   assert.ok(criticalIdx !== -1 && lowIdx !== -1 && criticalIdx < lowIdx);
+
+  // Full schema validator rejects falsy JSON primitives, invalid verdicts, null findings, and extra keys
+  for (const invalid of [
+    null,
+    false,
+    0,
+    "",
+    [],
+    { verdict: "ship", summary: "ok", findings: [], next_steps: [] },
+    { verdict: "approve", summary: "ok", findings: [null], next_steps: [] },
+    { verdict: "approve", summary: "ok", findings: [{ severity: "high", title: "T", body: "B", file: "f", line_start: 2, line_end: 1, confidence: 0.5, recommendation: "" }], next_steps: [] },
+    { verdict: "approve", summary: "ok", findings: [], next_steps: [], extra: true }
+  ]) {
+    assert.ok(validateReviewResultShape(invalid), `Expected schema error for ${JSON.stringify(invalid)}`);
+  }
 
   const nativeText = renderNativeReviewResult({ status: 0, stdout: "LGTM", stderr: "" }, { reviewLabel: "Review", targetLabel: "main" });
   assert.match(nativeText, /LGTM/);
