@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { actionTask } from "../lib/actions.mjs";
+import { actionStatus, actionTask } from "../lib/actions.mjs";
 import { loadBrokerSession, sendBrokerShutdown, waitForBrokerEndpoint } from "../lib/broker-lifecycle.mjs";
 import { captureTurn } from "../lib/codex-turn.mjs";
 import { runAppServerReview, runAppServerTurn } from "../lib/codex.mjs";
@@ -91,7 +91,7 @@ test("waitForBrokerEndpoint bounds stalled connections that withhold EOF", { tim
 test("explicit exact and prefix job references enforce session isolation", async () => {
   const dir = makeTempDir("agy-explicit-scope-");
   try {
-    await withEnv({ PLUGIN_DATA: path.join(dir, "pdata") }, () => {
+    await withEnv({ PLUGIN_DATA: path.join(dir, "pdata") }, async () => {
       createJobFiles(dir, "task-b-exact", {
         id: "task-b-exact", kind: "task", jobClass: "task", sessionId: "conv-b", status: "queued", phase: "queued", rendered: "secret"
       });
@@ -99,7 +99,7 @@ test("explicit exact and prefix job references enforce session isolation", async
         id: "task-b-done", kind: "task", jobClass: "task", sessionId: "conv-b", status: "completed", phase: "done", rendered: "B done"
       });
 
-      runWithSessionContext({ sessionId: "conv-a" }, () => {
+      await runWithSessionContext({ sessionId: "conv-a" }, async () => {
         for (const ref of ["task-b-exact", "task-b-e"]) {
           assert.throws(() => buildSingleJobSnapshot(dir, ref), /No job found/);
           assert.throws(() => resolveCancelableJob(dir, ref), /No job found/);
@@ -107,6 +107,25 @@ test("explicit exact and prefix job references enforce session isolation", async
         for (const ref of ["task-b-done", "task-b-d"]) {
           assert.throws(() => resolveResultJob(dir, ref), /No job found/);
         }
+        await assert.rejects(() => actionStatus({ cwd: dir, jobId: "task-b-exact" }), /No job found/);
+
+        const exactAll = await actionStatus({ cwd: dir, jobId: "task-b-exact", all: true });
+        assert.equal(exactAll.payload.job.id, "task-b-exact");
+        assert.equal(exactAll.payload.job.crossSession, true);
+        assert.equal(exactAll.rendered.includes("/codex:cancel task-b-exact"), false);
+
+        const waitAll = await actionStatus({ cwd: dir, jobId: "task-b-exact", all: true, wait: true, timeoutMs: 0 });
+        assert.equal(waitAll.payload.job.id, "task-b-exact");
+        assert.equal(waitAll.payload.waitTimedOut, true);
+
+        const doneAll = await actionStatus({ cwd: dir, jobId: "task-b-done", all: true });
+        assert.equal(doneAll.payload.job.id, "task-b-done");
+        assert.equal(doneAll.rendered.includes("/codex:result task-b-done"), false);
+
+        const listAll = await actionStatus({ cwd: dir, all: true });
+        assert.equal(listAll.rendered.includes("/codex:status task-b-exact --all"), true);
+        assert.equal(listAll.rendered.includes("/codex:cancel task-b-exact"), false);
+        assert.equal(listAll.rendered.includes("/codex:result task-b-done"), false);
       });
 
       runWithSessionContext({ sessionId: "conv-b" }, () => {
