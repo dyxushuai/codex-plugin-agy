@@ -199,6 +199,21 @@ test("stop-review-gate hook fast-paths non-edit / continuation / disabled cases 
     assert.equal(parseStopReviewOutput("ALLOW: ok").ok, true);
     assert.equal(parseStopReviewOutput("BLOCK: bad").ok, false);
     assert.equal(parseStopReviewOutput("weird").ok, false);
+
+    // Unavailable Codex when stop gate enabled: read-only turn allows, mutating turn continues with setup hint
+    assert.deepEqual(
+      evaluateStopReviewGate(
+        { cwd: workspace, terminationReason: "NO_TOOL_CALL", transcriptPath: readOnlyTranscript },
+        { getConfigImpl: () => ({ stopReviewGate: true }), getAvailabilityImpl: () => ({ available: false, detail: "not found" }) }
+      ),
+      {}
+    );
+    const missingCodexMut = evaluateStopReviewGate(
+      { cwd: workspace, terminationReason: "NO_TOOL_CALL", transcriptPath: mutTranscript },
+      { getConfigImpl: () => ({ stopReviewGate: true }), getAvailabilityImpl: () => ({ available: false, detail: "not found" }) }
+    );
+    assert.equal(missingCodexMut.decision, "continue");
+    assert.match(missingCodexMut.reason, /\/codex:setup/);
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;

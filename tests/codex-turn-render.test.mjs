@@ -86,6 +86,41 @@ test("codex-turn.mjs captures buffered notifications, touched files, and reasoni
   assert.deepEqual(extractReasoningSections({ parts: [{ text: "Alpha" }, { summary: "Beta" }] }), ["Alpha", "Beta"]);
   assert.equal(describeStartedItem(turnState, { type: "commandExecution", command: "npm test" }).phase, "verifying");
   assert.equal(describeCompletedItem(turnState, { type: "exitedReviewMode" }).phase, "finalizing");
+
+  // Disconnecting before turn/completed must reject immediately instead of hanging
+  let resolveExitError;
+  const errClient = {
+    notificationHandler: null,
+    exitError: new Error("codex app-server crashed"),
+    exitPromise: new Promise((resolve) => {
+      resolveExitError = resolve;
+    }),
+    setNotificationHandler(fn) {
+      this.notificationHandler = fn;
+    }
+  };
+  setTimeout(() => resolveExitError(), 20);
+  await assert.rejects(
+    () => captureTurn(errClient, "thread-crash", async () => ({ turn: { id: "turn-crash", status: "inProgress" } })),
+    /codex app-server crashed/
+  );
+
+  let resolveExitClean;
+  const eofClient = {
+    notificationHandler: null,
+    exitError: null,
+    exitPromise: new Promise((resolve) => {
+      resolveExitClean = resolve;
+    }),
+    setNotificationHandler(fn) {
+      this.notificationHandler = fn;
+    }
+  };
+  setTimeout(() => resolveExitClean(), 20);
+  await assert.rejects(
+    () => captureTurn(eofClient, "thread-eof", async () => ({ turn: { id: "turn-eof", status: "inProgress" } })),
+    /disconnected before turn completed/
+  );
 });
 
 test("render.mjs formats setup sandbox warnings, adversarial findings, and Antigravity hints", () => {

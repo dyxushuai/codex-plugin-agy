@@ -7,6 +7,7 @@ import readline from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { actionAdversarialReview } from "../lib/actions.mjs";
 import {
   clearBrokerSessionIfMatching,
   ensureBrokerSession,
@@ -16,7 +17,8 @@ import {
   withBrokerLock
 } from "../lib/broker-lifecycle.mjs";
 import { createTempDir } from "../lib/fs.mjs";
-import { resolveStateDir } from "../lib/state.mjs";
+import { runCommandChecked } from "../lib/process.mjs";
+import { listJobs, resolveStateDir } from "../lib/state.mjs";
 import { createMcpServer, MCP_TOOLS, shutdownTouchedWorkspaces } from "../scripts/mcp-server.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -562,6 +564,129 @@ rl.on("line", (line) => {
         await new Promise((resolve) => entry.srv.close(resolve));
       }
     }
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("broker exits and closes waiting client on upstream crash, and invalid adversarial JSON marks job failed", async () => {
+  const dir = createTempDir("agy-upstream-crash-");
+  const prevPluginData = process.env.PLUGIN_DATA;
+  const prevPath = process.env.PATH;
+  const prevSandbox = process.env.AGY_CODEX_SANDBOX;
+  const prevEndpoint = process.env.AGY_CODEX_APP_SERVER_ENDPOINT;
+  process.env.PLUGIN_DATA = path.join(dir, "plugin-data");
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+
+  // 1. Upstream codex crashes right after turn/start -> broker closes waiting socket & clears broker.json
+  const crashCodex = path.join(binDir, "codex");
+  fs.writeFileSync(
+    crashCodex,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  if (msg.method === "initialize") process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
+  else if (msg.method === "thread/start") process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "th-1" } } }) + "\\n");
+  else if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "turn-1", status: "inProgress" } } }) + "\\n");
+    setTimeout(() => process.exit(1), 30);
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(crashCodex, 0o755);
+
+  const wsBroker = path.join(dir, "ws-broker");
+  const wsReview = path.join(dir, "ws-review");
+  fs.mkdirSync(wsBroker, { recursive: true });
+  fs.mkdirSync(wsReview, { recursive: true });
+
+  const sockPath = path.join(dir, "crash-broker.sock");
+  const pidFile = path.join(dir, "crash-broker.pid");
+  const endpoint = `unix:${sockPath}`;
+
+  try {
+    const broker = spawn(
+      process.execPath,
+      [path.join(ROOT_DIR, "scripts", "app-server-broker.mjs"), "serve", "--endpoint", endpoint, "--cwd", wsBroker, "--pid-file", pidFile, "--idle-timeout-ms", "5000"],
+      { cwd: wsBroker, env: { ...process.env, PATH: `${binDir}:${prevPath}` }, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    const deadline = Date.now() + 2000;
+    while (!fs.existsSync(sockPath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    saveBrokerSession(wsBroker, { endpoint, pid: broker.pid, pidFile, sessionDir: dir });
+
+    const client = net.createConnection({ path: sockPath });
+    client.resume();
+    await new Promise((resolve) => client.on("connect", resolve));
+    const clientClosed = new Promise((resolve) => client.on("close", resolve));
+    client.write(`${JSON.stringify({ id: 1, method: "thread/start", params: {} })}\n`);
+    client.write(`${JSON.stringify({ id: 2, method: "turn/start", params: { threadId: "th-1" } })}\n`);
+
+    const [brokerExit] = await Promise.all([new Promise((resolve) => broker.on("close", resolve)), clientClosed]);
+    assert.notEqual(brokerExit, 0);
+    assert.equal(loadBrokerSession(wsBroker), null);
+
+    // 2. Adversarial review returning malformed JSON fails with exitStatus: 1 and retains rawOutput/parseError
+    fs.writeFileSync(
+      crashCodex,
+      `#!/usr/bin/env node
+import readline from "node:readline";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("codex-cli 0.99.0"); process.exit(0); }
+if (args[0] === "app-server" && args[1] === "--help") { console.log("ok"); process.exit(0); }
+if (args[0] === "app-server") {
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    const msg = JSON.parse(line);
+    if (msg.id === undefined) return;
+    if (msg.method === "initialize") process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
+    else if (msg.method === "thread/start") process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "th-bad" } } }) + "\\n");
+    else if (msg.method === "turn/start") {
+      process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "turn-bad", status: "inProgress" } } }) + "\\n");
+      process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: "th-bad", turnId: "turn-bad", item: { type: "agentMessage", phase: "final_answer", text: "{bad json" } } }) + "\\n");
+      process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: "th-bad", turn: { id: "turn-bad", status: "completed" } } }) + "\\n");
+    }
+  });
+}
+`,
+      "utf8"
+    );
+    fs.chmodSync(crashCodex, 0o755);
+
+    runCommandChecked("git", ["init", "-b", "main"], { cwd: wsReview });
+    runCommandChecked("git", ["config", "user.name", "Test"], { cwd: wsReview });
+    runCommandChecked("git", ["config", "user.email", "t@example.com"], { cwd: wsReview });
+    fs.writeFileSync(path.join(wsReview, "a.js"), "1\n", "utf8");
+    runCommandChecked("git", ["add", "a.js"], { cwd: wsReview });
+    runCommandChecked("git", ["commit", "-m", "init"], { cwd: wsReview });
+    fs.writeFileSync(path.join(wsReview, "a.js"), "2\n", "utf8");
+
+    process.env.PATH = `${binDir}:${prevPath}`;
+    process.env.AGY_CODEX_SANDBOX = "danger-full-access";
+    delete process.env.AGY_CODEX_APP_SERVER_ENDPOINT;
+    const reviewOutcome = await actionAdversarialReview({ cwd: wsReview, scope: "working-tree" });
+    assert.equal(reviewOutcome.exitStatus, 1);
+    assert.equal(reviewOutcome.payload.rawOutput, "{bad json");
+    assert.ok(reviewOutcome.payload.parseError);
+    assert.equal(listJobs(wsReview)[0].status, "failed");
+    await shutdownTouchedWorkspaces(new Set([wsReview]));
+  } finally {
+    process.env.PATH = prevPath;
+    if (prevSandbox === undefined) delete process.env.AGY_CODEX_SANDBOX;
+    else process.env.AGY_CODEX_SANDBOX = prevSandbox;
+    if (prevEndpoint === undefined) delete process.env.AGY_CODEX_APP_SERVER_ENDPOINT;
+    else process.env.AGY_CODEX_APP_SERVER_ENDPOINT = prevEndpoint;
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
     } else {

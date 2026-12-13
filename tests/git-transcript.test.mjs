@@ -48,6 +48,52 @@ test("git.mjs resolves working-tree and branch review targets and collects inlin
     const wtCtx = collectReviewContext(repoDir, dirtyTarget, { maxInlineFiles: 0 });
     assert.equal(wtCtx.inputMode, "self-collect");
     assert.match(wtCtx.collectionGuidance, /lightweight summary/i);
+    assert.equal(wtCtx.content.includes("export const b = 2;"), false);
+    assert.match(wtCtx.content, /b\.js/);
+
+    // Untracked symlink pointing outside repository must be skipped and never disclose external contents
+    const outsideSecret = path.join(path.dirname(repoDir), "secret-outside.txt");
+    fs.writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE_TOKEN\n", "utf8");
+    const symPath = path.join(repoDir, "leak.txt");
+    try {
+      fs.symlinkSync(outsideSecret, symPath);
+      const inlineCtx = collectReviewContext(repoDir, dirtyTarget, { includeDiff: true });
+      assert.match(inlineCtx.content, /\(skipped: symlink\)/);
+      assert.equal(inlineCtx.content.includes("TOP_SECRET_OUTSIDE_TOKEN"), false);
+    } finally {
+      if (fs.existsSync(symPath)) {
+        fs.unlinkSync(symPath);
+      }
+      if (fs.existsSync(outsideSecret)) {
+        fs.unlinkSync(outsideSecret);
+      }
+    }
+
+    // Large untracked files count toward diffBytes and force self-collect
+    fs.writeFileSync(path.join(repoDir, "b.js"), "x".repeat(400), "utf8");
+    const boundedCtx = collectReviewContext(repoDir, dirtyTarget, { maxInlineFiles: 10, maxInlineDiffBytes: 100 });
+    assert.equal(boundedCtx.inputMode, "self-collect");
+    assert.equal(boundedCtx.content.includes("x".repeat(50)), false);
+
+    // Default branch detection preserves remote-tracking origin/<branch> from origin/HEAD when no local main exists
+    const remoteRepo = createTempDir("agy-remote-git-");
+    try {
+      runCommandChecked("git", ["init", "-b", "feat/only"], { cwd: remoteRepo });
+      runCommandChecked("git", ["config", "user.name", "Test User"], { cwd: remoteRepo });
+      runCommandChecked("git", ["config", "user.email", "test@example.com"], { cwd: remoteRepo });
+      fs.writeFileSync(path.join(remoteRepo, "f.txt"), "base\n", "utf8");
+      runCommandChecked("git", ["add", "f.txt"], { cwd: remoteRepo });
+      runCommandChecked("git", ["commit", "-m", "base"], { cwd: remoteRepo });
+      const headOid = runCommandChecked("git", ["rev-parse", "HEAD"], { cwd: remoteRepo }).stdout.trim();
+      runCommandChecked("git", ["update-ref", "refs/remotes/origin/main", headOid], { cwd: remoteRepo });
+      runCommandChecked("git", ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], { cwd: remoteRepo });
+
+      const remoteTarget = resolveReviewTarget(remoteRepo, { scope: "branch" });
+      assert.equal(remoteTarget.mode, "branch");
+      assert.equal(remoteTarget.baseRef, "origin/main");
+    } finally {
+      fs.rmSync(remoteRepo, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

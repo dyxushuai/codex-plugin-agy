@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
@@ -22,6 +23,8 @@ import {
   resolveJobFile,
   resolveJobLogFile,
   resolveStateDir,
+  resolveStateFile,
+  resolveStateRoot,
   setConfig,
   upsertJob,
   writeJobFile
@@ -97,6 +100,14 @@ test("state.mjs uses PLUGIN_DATA, stores config, and prunes beyond MAX_JOBS", ()
     assert.equal(jobs.length, MAX_JOBS);
     assert.equal(fs.existsSync(resolveJobFile(workspace, "job-000")), false);
     assert.equal(fs.existsSync(resolveJobLogFile(workspace, "job-000")), false);
+
+    // Fallback resolveStateRoot isolates per user and POSIX permissions stay 0700/0600
+    const fallbackRoot = resolveStateRoot({});
+    assert.notEqual(fallbackRoot, path.join(os.tmpdir(), "codex-plugin-agy", "state"));
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(stateDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(resolveStateFile(workspace)).mode & 0o777, 0o600);
+    }
   } finally {
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;

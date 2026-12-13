@@ -92,14 +92,25 @@ async function main() {
     }
   }
 
-  async function shutdown(server) {
+  async function shutdown(server, { forceCloseSockets = false } = {}) {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
     clearIdleTimer();
     for (const socket of sockets) {
-      socket.end();
+      if (forceCloseSockets) {
+        socket.destroy();
+      } else {
+        socket.end();
+      }
+    }
+    if (!forceCloseSockets && sockets.size > 0) {
+      setTimeout(() => {
+        for (const socket of sockets) {
+          socket.destroy();
+        }
+      }, 100).unref?.();
     }
     await appClient.close().catch(() => {});
     await new Promise((resolve) => server.close(resolve));
@@ -293,6 +304,14 @@ async function main() {
 
   server.listen(listenTarget.path, () => {
     scheduleIdleShutdown(server);
+  });
+
+  appClient.exitPromise.then(async () => {
+    if (shuttingDown) {
+      return;
+    }
+    await shutdown(server, { forceCloseSockets: true });
+    process.exit(1);
   });
 }
 

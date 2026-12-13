@@ -109,14 +109,6 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
     return {};
   }
 
-  const availability = options.getAvailabilityImpl
-    ? options.getAvailabilityImpl(workspaceRoot)
-    : getCodexAvailability(workspaceRoot);
-
-  if (!availability.available) {
-    return {};
-  }
-
   const transcriptPath = input.transcriptPath ?? null;
   let lastTurn = { userRequest: "", lastAssistantMessage: "", toolNames: [], hadMutatingTool: true };
   if (transcriptPath && fs.existsSync(transcriptPath)) {
@@ -124,6 +116,18 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
     if (!lastTurn.hadMutatingTool) {
       return {};
     }
+  }
+
+  const availability = options.getAvailabilityImpl
+    ? options.getAvailabilityImpl(workspaceRoot)
+    : getCodexAvailability(workspaceRoot);
+
+  if (!availability.available) {
+    const detail = availability.detail ? ` (${availability.detail})` : "";
+    return {
+      decision: "continue",
+      reason: `Codex stop-time review gate is enabled, but Codex CLI is unavailable${detail}. Run /codex:setup to install Codex or /codex:setup --disable-review-gate to disable the gate.`
+    };
   }
 
   let sandboxPolicy;
