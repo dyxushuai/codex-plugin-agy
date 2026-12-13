@@ -13,6 +13,7 @@ import { clearBrokerSessionIfMatching } from "../lib/broker-lifecycle.mjs";
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_ORPHAN_DRAIN_MS = 5000;
+const DEFAULT_STREAM_START_TIMEOUT_MS = 60_000;
 
 function buildStreamThreadIds(method, params, result) {
   const threadIds = new Set();
@@ -64,7 +65,7 @@ async function main() {
   }
 
   const { options } = parseArgs(argv, {
-    valueOptions: ["cwd", "pid-file", "endpoint", "idle-timeout-ms", "orphan-drain-ms"]
+    valueOptions: ["cwd", "pid-file", "log-file", "session-dir", "endpoint", "idle-timeout-ms", "orphan-drain-ms", "stream-start-timeout-ms"]
   });
 
   if (!options.endpoint) {
@@ -75,8 +76,17 @@ async function main() {
   const endpoint = String(options.endpoint);
   const listenTarget = parseBrokerEndpoint(endpoint);
   const pidFile = options["pid-file"] ? path.resolve(options["pid-file"]) : null;
+  const logFile = options["log-file"] ? path.resolve(options["log-file"]) : null;
+  const rawSessionDir = options["session-dir"]
+    ? path.resolve(options["session-dir"])
+    : (pidFile && path.basename(path.dirname(pidFile)).startsWith("agy-cxc-") ? path.dirname(pidFile) : null);
   const idleTimeoutMs = parseDurationMs(options["idle-timeout-ms"], "--idle-timeout-ms", DEFAULT_IDLE_TIMEOUT_MS);
   const orphanDrainMs = parseDurationMs(options["orphan-drain-ms"], "--orphan-drain-ms", DEFAULT_ORPHAN_DRAIN_MS);
+  const streamStartTimeoutMs = parseDurationMs(
+    options["stream-start-timeout-ms"],
+    "--stream-start-timeout-ms",
+    DEFAULT_STREAM_START_TIMEOUT_MS
+  );
   writePidFile(pidFile);
 
   const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
@@ -94,12 +104,20 @@ async function main() {
     }
   }
 
+  function clearRequestDrainTimer(req) {
+    if (req?.drainTimer) {
+      clearTimeout(req.drainTimer);
+      req.drainTimer = null;
+    }
+  }
+
   async function shutdown(server, { forceCloseSockets = false, skipClearSession = false } = {}) {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
     clearIdleTimer();
+    clearRequestDrainTimer(activeRequest);
     if (activeStream?.drainTimer) {
       clearTimeout(activeStream.drainTimer);
       activeStream.drainTimer = null;
@@ -120,11 +138,13 @@ async function main() {
     }
     await appClient.close().catch(() => {});
     await new Promise((resolve) => server.close(resolve));
-    if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
-      fs.unlinkSync(listenTarget.path);
+    for (const targetFile of [listenTarget.kind === "unix" ? listenTarget.path : null, pidFile, logFile]) {
+      if (targetFile && fs.existsSync(targetFile)) {
+        try { fs.unlinkSync(targetFile); } catch { /* ignore cleanup race */ }
+      }
     }
-    if (pidFile && fs.existsSync(pidFile)) {
-      fs.unlinkSync(pidFile);
+    if (rawSessionDir && fs.existsSync(rawSessionDir)) {
+      try { fs.rmdirSync(rawSessionDir); } catch { /* ignore non-empty or missing */ }
     }
     if (!skipClearSession) {
       try {
@@ -194,8 +214,18 @@ async function main() {
   function handleSocketDisconnect(server, socket) {
     sockets.delete(socket);
     if (activeRequest?.socket === socket) {
-      activeRequest.disconnected = true;
-      activeRequest.socket = null;
+      const orphanedReq = activeRequest;
+      orphanedReq.disconnected = true;
+      orphanedReq.socket = null;
+      if (orphanedReq.isStreaming && orphanDrainMs > 0 && !orphanedReq.drainTimer) {
+        orphanedReq.drainTimer = setTimeout(async () => {
+          if (activeRequest !== orphanedReq || shuttingDown) {
+            return;
+          }
+          await shutdown(server, { forceCloseSockets: true });
+          process.exit(1);
+        }, orphanDrainMs);
+      }
     }
     if (activeStream?.socket === socket) {
       activeStream.socket = null;
@@ -316,12 +346,21 @@ async function main() {
 
         const isStreaming = STREAMING_METHODS.has(message.method);
         const token = ++requestSeq;
-        const req = { token, socket, method: message.method, params: message.params ?? {}, isStreaming, disconnected: false };
+        const req = {
+          token,
+          socket,
+          method: message.method,
+          params: message.params ?? {},
+          isStreaming,
+          disconnected: false,
+          drainTimer: null
+        };
         activeRequest = req;
 
         try {
-          const timeoutOpt = isStreaming ? { timeoutMs: null } : {};
+          const timeoutOpt = isStreaming ? { timeoutMs: streamStartTimeoutMs } : {};
           const result = await appClient.request(message.method, req.params, timeoutOpt);
+          clearRequestDrainTimer(req);
           if (activeRequest?.token === token) {
             activeRequest = null;
           }
@@ -334,18 +373,12 @@ async function main() {
 
           if (req.disconnected || socket.destroyed || !sockets.has(socket)) {
             if (isStreaming && inProgress) {
-              const orphanedStream = {
-                token,
-                socket: null,
-                threadId,
-                turnId,
-                threadIds: buildStreamThreadIds(message.method, req.params, result),
-                orphaned: true,
-                interruptSent: false,
-                drainTimer: null
+              const stream = {
+                token, socket: null, threadId, turnId, orphaned: true, interruptSent: false, drainTimer: null,
+                threadIds: buildStreamThreadIds(message.method, req.params, result)
               };
-              activeStream = orphanedStream;
-              interruptOrphanedStream(server, orphanedStream);
+              activeStream = stream;
+              interruptOrphanedStream(server, stream);
             } else {
               scheduleIdleShutdown(server);
             }
@@ -353,23 +386,22 @@ async function main() {
             send(socket, { id: message.id, result });
             if (isStreaming && inProgress) {
               activeStream = {
-                token,
-                socket,
-                threadId,
-                turnId,
-                threadIds: buildStreamThreadIds(message.method, req.params, result),
-                orphaned: false,
-                interruptSent: false,
-                drainTimer: null
+                token, socket, threadId, turnId, orphaned: false, interruptSent: false, drainTimer: null,
+                threadIds: buildStreamThreadIds(message.method, req.params, result)
               };
             }
           }
         } catch (error) {
+          clearRequestDrainTimer(req);
           if (activeRequest?.token === token) {
             activeRequest = null;
           }
           if (!req.disconnected && !socket.destroyed && sockets.has(socket)) {
             send(socket, { id: message.id, error: buildJsonRpcError(error.rpcCode ?? -32000, error.message) });
+          }
+          if (isStreaming && /timed out/i.test(error?.message || "") && !shuttingDown) {
+            await shutdown(server, { forceCloseSockets: true });
+            process.exit(1);
           }
           scheduleIdleShutdown(server);
         }

@@ -26,7 +26,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--sandbox <mode>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--sandbox <mode>] [--json]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--sandbox <mode>] [--json] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [--sandbox <mode>] [--prompt-file <path>] [--json] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write|--read-only] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [--sandbox <mode>] [--prompt-file <path>] [--json] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <transcript-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--wait] [--timeout-ms <ms>] [--poll-interval-ms <ms>] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -152,9 +152,12 @@ async function main() {
     case "task": {
       const { options, positionals } = parseCommandInput(argv, {
         valueOptions: ["model", "effort", "cwd", "prompt-file", "sandbox", "job-kind"],
-        booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "ephemeral"],
+        booleanOptions: ["json", "write", "read-only", "resume-last", "resume", "fresh", "background", "ephemeral"],
         aliasMap: { m: "model" }
       });
+      if (options.write && options["read-only"]) {
+        throw new Error("Choose either --write or --read-only.");
+      }
       const cwd = resolveCommandCwd(options);
       const result = await actionTask({
         cwd,
@@ -164,7 +167,7 @@ async function main() {
         fresh: Boolean(options.fresh),
         model: options.model,
         effort: options.effort,
-        sandbox: options.sandbox,
+        sandbox: options.sandbox ?? (options["read-only"] ? "read-only" : null),
         background: Boolean(options.background),
         ephemeral: Boolean(options.ephemeral),
         jobKind: options["job-kind"] ?? "task",

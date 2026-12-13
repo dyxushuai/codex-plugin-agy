@@ -112,7 +112,11 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
   const transcriptPath = input.transcriptPath ?? null;
   let lastTurn = { userRequest: "", lastAssistantMessage: "", toolNames: [], hadMutatingTool: true, evidenceComplete: false };
   if (transcriptPath && fs.existsSync(transcriptPath)) {
-    lastTurn = extractLastAgyTurn(transcriptPath);
+    try {
+      lastTurn = extractLastAgyTurn(transcriptPath);
+    } catch {
+      lastTurn = { userRequest: "", lastAssistantMessage: "", toolNames: [], hadMutatingTool: true, evidenceComplete: false };
+    }
     if (lastTurn.evidenceComplete && !lastTurn.hadMutatingTool) {
       return {};
     }

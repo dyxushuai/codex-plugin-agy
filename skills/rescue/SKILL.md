@@ -13,7 +13,7 @@ Delegate investigation, diagnosis, or implementation tasks to Codex through `mcp
 - `--resume` / `--fresh`: thread continuation control. Strip these flags from the task prompt text.
 - `--model <model|spark>`: map `spark` to `gpt-5.3-codex-spark`. Leave unset unless the user explicitly requested a model.
 - `--effort <none|minimal|low|medium|high|xhigh>`: leave unset unless the user explicitly requested a reasoning effort.
-- `--read-only` / `--write`: default to write-capable (`write: true`) unless the user passed `--read-only` or asked only for read-only diagnosis, review, or research without edits.
+- `--read-only` / `--write`: default to write-capable (`write: true`) unless the user passed `--read-only` or explicitly asked only for read-only diagnosis, review, or research without edits. Whenever read-only mode is requested (`--read-only` or read-only intent), pass BOTH `write: false` and `sandbox: "read-only"` so restricted hosts refuse rather than silently elevating to `danger-full-access`.
 
 ## Thread continuation check
 
