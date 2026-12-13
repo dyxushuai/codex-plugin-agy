@@ -16,6 +16,7 @@ import {
   withBrokerLock
 } from "../lib/broker-lifecycle.mjs";
 import { createTempDir } from "../lib/fs.mjs";
+import { resolveStateDir } from "../lib/state.mjs";
 import { createMcpServer, MCP_TOOLS, shutdownTouchedWorkspaces } from "../scripts/mcp-server.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -428,6 +429,130 @@ rl.on("line", (line) => {
     }
     await new Promise((resolve) => silentServer.close(resolve));
     await new Promise((resolve) => badServer.close(resolve));
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("contradictory shutdown acks, dead-owner .broker.lock, and multi-workspace cleanup errors are handled safely", async () => {
+  const dir = createTempDir("agy-broker-review3-");
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = path.join(dir, "plugin-data");
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const fakeCodex = path.join(binDir, "codex");
+  fs.writeFileSync(
+    fakeCodex,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { ok: true } }) + "\\n");
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(fakeCodex, 0o755);
+
+  const serverSockets = new Set();
+  const makeReplyServer = (sockPath, payload) => {
+    const srv = net.createServer((sock) => {
+      serverSockets.add(sock);
+      sock.on("close", () => serverSockets.delete(sock));
+      sock.on("data", () => sock.write(`${JSON.stringify(payload)}\n`));
+    });
+    return { srv, endpoint: `unix:${sockPath}`, sockPath };
+  };
+
+  const wsAck = path.join(dir, "ws-ack");
+  const wsCrash = path.join(dir, "ws-crash");
+  const wsBlocked = path.join(dir, "ws-blocked");
+  const wsOk = path.join(dir, "ws-ok");
+  for (const w of [wsAck, wsCrash, wsBlocked, wsOk]) {
+    fs.mkdirSync(w, { recursive: true });
+  }
+
+  const contradictory = makeReplyServer(path.join(dir, "both.sock"), { id: 1, result: { shutdown: true, deferred: true } });
+  const mismatchedId = makeReplyServer(path.join(dir, "id2.sock"), { id: 2, result: { shutdown: true } });
+  const rpcError = makeReplyServer(path.join(dir, "err.sock"), {
+    id: 1,
+    error: { code: -32000, message: "boom" },
+    result: { shutdown: true }
+  });
+
+  try {
+    // 1. Contradictory, mismatched ID, and RPC-error shutdown acks must preserve live broker & broker.json
+    for (const entry of [contradictory, mismatchedId, rpcError]) {
+      await new Promise((resolve) => entry.srv.listen(entry.sockPath, resolve));
+      saveBrokerSession(wsAck, { endpoint: entry.endpoint, pid: process.pid, sessionDir: dir });
+      const res = await sendBrokerShutdown(entry.endpoint, 200);
+      assert.equal(res.ok, false);
+      assert.equal(res.shutdown, false);
+      assert.equal(res.stale, false);
+      assert.equal(res.reason, "invalid-response");
+      await shutdownTouchedWorkspaces(new Set([wsAck]), { shutdownTimeoutMs: 200 });
+      assert.equal(fs.existsSync(entry.sockPath), true);
+      assert.equal(loadBrokerSession(wsAck)?.endpoint, entry.endpoint);
+    }
+
+    // 2. Fresh .broker.lock left behind by a crashed process is reclaimed immediately (< 15s staleMs)
+    const crashStateDir = resolveStateDir(wsCrash);
+    fs.mkdirSync(crashStateDir, { recursive: true });
+    const crashChild = spawn(
+      process.execPath,
+      [
+        "-e",
+        `import fs from "node:fs"; import path from "node:path"; fs.writeFileSync(path.join(${JSON.stringify(crashStateDir)}, ".broker.lock"), JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: "crashed-1" }));`
+      ],
+      { stdio: "ignore" }
+    );
+    const crashExit = await new Promise((resolve) => crashChild.on("close", resolve));
+    assert.equal(crashExit, 0);
+
+    const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, PLUGIN_DATA: process.env.PLUGIN_DATA };
+    const recoveredSession = await ensureBrokerSession(wsCrash, {
+      env,
+      idleTimeoutMs: 2000,
+      lockOptions: { timeoutMs: 2000, staleMs: 15000 }
+    });
+    assert.ok(recoveredSession?.endpoint);
+    await sendBrokerShutdown(recoveredSession.endpoint);
+
+    // 3. Contended lock in workspace 1 isolates failure and still shuts down & cleans workspace 2
+    const blockedStateDir = resolveStateDir(wsBlocked);
+    fs.mkdirSync(blockedStateDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(blockedStateDir, ".broker.lock"),
+      JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: "live-holder" })
+    );
+    saveBrokerSession(wsBlocked, { endpoint: `unix:${path.join(dir, "missing-blocked.sock")}`, pid: 999999 });
+
+    const okSession = await ensureBrokerSession(wsOk, { env, idleTimeoutMs: 2000 });
+    assert.ok(okSession?.endpoint);
+
+    const errors = [];
+    await shutdownTouchedWorkspaces(new Set([wsBlocked, wsOk]), {
+      lockOptions: { timeoutMs: 80, staleMs: 15000 },
+      onError: (ws, err) => errors.push({ ws, message: err?.message ?? String(err) })
+    });
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].ws, wsBlocked);
+    assert.ok(loadBrokerSession(wsBlocked));
+    assert.equal(loadBrokerSession(wsOk), null);
+  } finally {
+    for (const sock of serverSockets) {
+      sock.destroy();
+    }
+    await new Promise((resolve) => contradictory.srv.close(resolve));
+    await new Promise((resolve) => mismatchedId.srv.close(resolve));
+    await new Promise((resolve) => rpcError.srv.close(resolve));
     if (prevPluginData === undefined) {
       delete process.env.PLUGIN_DATA;
     } else {

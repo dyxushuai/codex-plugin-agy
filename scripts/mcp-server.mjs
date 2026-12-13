@@ -240,21 +240,30 @@ export function createMcpServer({
 
 export async function shutdownTouchedWorkspaces(workspaces, options = {}) {
   for (const workspaceRoot of workspaces) {
-    const brokerSession = loadBrokerSession(workspaceRoot);
-    if (!brokerSession?.endpoint) {
-      continue;
+    try {
+      const brokerSession = loadBrokerSession(workspaceRoot);
+      if (!brokerSession?.endpoint) {
+        continue;
+      }
+      const res = await sendBrokerShutdown(brokerSession.endpoint, options.shutdownTimeoutMs).catch(() => ({
+        ok: false,
+        shutdown: false,
+        deferred: false,
+        stale: false,
+        reason: "error"
+      }));
+      if (!res.shutdown && !res.stale) {
+        continue;
+      }
+      await cleanupBrokerSessionIfMatching(workspaceRoot, brokerSession, options.lockOptions);
+    } catch (error) {
+      if (options.onError) {
+        options.onError(workspaceRoot, error);
+      } else {
+        const message = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`[codex-mcp] Failed to clean up broker for ${workspaceRoot}: ${message}\n`);
+      }
     }
-    const res = await sendBrokerShutdown(brokerSession.endpoint, options.shutdownTimeoutMs).catch(() => ({
-      ok: false,
-      shutdown: false,
-      deferred: false,
-      stale: false,
-      reason: "error"
-    }));
-    if (!res.shutdown && !res.stale) {
-      continue;
-    }
-    await cleanupBrokerSessionIfMatching(workspaceRoot, brokerSession);
   }
 }
 
@@ -280,9 +289,15 @@ function runStdioServer() {
       return;
     }
     shuttingDown = true;
-    await Promise.allSettled([...activeRequests]);
-    await shutdownTouchedWorkspaces(touchedWorkspaces);
-    process.exit(code);
+    try {
+      await Promise.allSettled([...activeRequests]);
+      await shutdownTouchedWorkspaces(touchedWorkspaces).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`[codex-mcp] Shutdown cleanup error: ${message}\n`);
+      });
+    } finally {
+      process.exit(code);
+    }
   }
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
