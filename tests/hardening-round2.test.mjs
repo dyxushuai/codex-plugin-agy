@@ -6,7 +6,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 
-import { actionCancel, actionSetup, actionTask } from "../lib/actions.mjs";
+import { actionCancel, actionSetup, actionTask, actionTaskResumeCandidate } from "../lib/actions.mjs";
 import { CodexAppServerClient } from "../lib/app-server.mjs";
 import { loadBrokerSession, sendBrokerShutdown } from "../lib/broker-lifecycle.mjs";
 import { captureTurn, collectTouchedFiles } from "../lib/codex-turn.mjs";
@@ -203,6 +203,13 @@ test("renderStoredJobResult preserves failure details and stderr on partial fail
 
 test("sessionId enforcement blocks blank MCP sessionId and cross-session cancel or resume bypass", async () => {
   const dir = makeTempDir("agy-session-bypass-");
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(binDir, "codex"),
+    '#!/usr/bin/env node\nif (process.argv.includes("--version")) { console.log("codex-cli 0.177.4"); process.exit(0); }\nconsole.log("ok");\n',
+    { mode: 0o755 }
+  );
   const server = createMcpServer();
   try {
     for (const tool of ["status", "cancel", "rescue"]) {
@@ -218,13 +225,17 @@ test("sessionId enforcement blocks blank MCP sessionId and cross-session cancel 
     });
     assert.deepEqual(hookBlank.overwrite, { sessionId: "conv-a" });
 
-    await withEnv({ PLUGIN_DATA: path.join(dir, "pdata") }, async () => {
+    await withEnv({ PATH: `${binDir}:${process.env.PATH}`, PLUGIN_DATA: path.join(dir, "pdata") }, async () => {
       createJobFiles(dir, "job-b-queued", { id: "job-b-queued", kind: "task", jobClass: "task", sessionId: "conv-b", status: "queued", phase: "queued" });
       createJobFiles(dir, "task-b-done", { id: "task-b-done", kind: "task", jobClass: "task", sessionId: "conv-b", threadId: "th-b", status: "completed", phase: "done" });
 
       await runWithSessionContext({ sessionId: hookBlank.overwrite.sessionId }, async () => {
+        assert.equal(actionTaskResumeCandidate({ cwd: dir }).payload.available, false);
         await assert.rejects(() => actionCancel({ cwd: dir }), /No active/);
         await assert.rejects(() => actionTask({ cwd: dir, resume: true, prompt: "steal" }), /No previous Codex task thread/);
+      });
+      await runWithSessionContext({ sessionId: "conv-b" }, async () => {
+        assert.equal(actionTaskResumeCandidate({ cwd: dir }).payload.candidate?.id, "task-b-done");
       });
       assert.equal(listJobs(dir).find((j) => j.id === "job-b-queued")?.status, "queued");
     });
