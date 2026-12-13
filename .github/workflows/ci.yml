@@ -1,0 +1,126 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      surfaces: ${{ steps.filter.outputs.surfaces }}
+      runtime: ${{ steps.filter.outputs.runtime }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            surfaces:
+              - 'plugin.json'
+              - 'mcp_config.json'
+              - 'hooks.json'
+              - 'schemas/**'
+              - 'prompts/**'
+              - 'rules/**'
+              - 'skills/**'
+              - '.github/workflows/ci.yml'
+            runtime:
+              - 'package.json'
+              - 'lib/**'
+              - 'scripts/**'
+              - 'tests/**'
+              - '.github/workflows/ci.yml'
+
+  validate-surfaces:
+    needs: changes
+    if: ${{ needs.changes.outputs.surfaces == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Validate JSON and schemas
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            for (const f of ["plugin.json", "mcp_config.json", "hooks.json"]) {
+              JSON.parse(fs.readFileSync(f, "utf8"));
+            }
+            const mcp = JSON.parse(fs.readFileSync("mcp_config.json", "utf8"));
+            if (!mcp.mcpServers || !mcp.mcpServers.companion) {
+              throw new Error("mcp_config.json missing mcpServers.companion");
+            }
+            const hooks = JSON.parse(fs.readFileSync("hooks.json", "utf8"));
+            for (const [name, cfg] of Object.entries(hooks)) {
+              for (const ev of ["SessionStart", "Stop"]) {
+                if (cfg[ev]) {
+                  if (!Array.isArray(cfg[ev])) throw new Error(`${name}.${ev} must be array`);
+                  for (const h of cfg[ev]) {
+                    if (h.matcher || h.hooks) throw new Error(`${name}.${ev} must be flat without matcher/hooks wrapper`);
+                    if (typeof h.command !== "string") throw new Error(`${name}.${ev} missing command`);
+                  }
+                }
+              }
+            }
+            for (const entry of fs.readdirSync("schemas")) {
+              if (entry.endsWith(".json")) {
+                const schema = JSON.parse(fs.readFileSync(path.join("schemas", entry), "utf8"));
+                if (schema.type !== "object" || !Array.isArray(schema.required)) {
+                  throw new Error(`Invalid schema ${entry}`);
+                }
+              }
+            }
+          '
+      - name: Validate skill frontmatter and size limits
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const rules = fs.readFileSync("rules/AGENTS.md", "utf8");
+            if (Buffer.byteLength(rules, "utf8") >= 2048) {
+              throw new Error("rules/AGENTS.md exceeds 2 KB");
+            }
+            for (const dir of fs.readdirSync("skills")) {
+              const p = path.join("skills", dir, "SKILL.md");
+              const raw = fs.readFileSync(p, "utf8");
+              if (Buffer.byteLength(raw, "utf8") > 24000) {
+                throw new Error(`${p} exceeds 24 KB`);
+              }
+              const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+              if (!m) throw new Error(`${p} missing YAML frontmatter`);
+              if (!/^name:\s*\S+/m.test(m[1]) || !/^description:\s*\S+/m.test(m[1])) {
+                throw new Error(`${p} missing name or description in frontmatter`);
+              }
+            }
+          '
+
+  test-runtime:
+    needs: changes
+    if: ${{ needs.changes.outputs.runtime == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Syntax check .mjs files
+        run: |
+          set -e
+          for f in $(find lib scripts tests -type f -name '*.mjs' 2>/dev/null); do
+            node --check "$f"
+          done
+      - name: Run unit tests
+        run: |
+          if ls tests/*.test.mjs >/dev/null 2>&1; then
+            node --test tests/*.test.mjs
+          else
+            echo "No tests/*.test.mjs files found"
+          fi
