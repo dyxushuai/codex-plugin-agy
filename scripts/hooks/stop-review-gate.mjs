@@ -191,7 +191,14 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
   }
 
   if (result.error || result.status !== 0) {
-    const detail = String(result.error?.message || result.stderr || result.stdout || "").trim();
+    let payloadDetail = "";
+    if (result.stdout) {
+      try {
+        const parsed = JSON.parse(result.stdout);
+        payloadDetail = String(parsed?.errorMessage || parsed?.error || parsed?.rawOutput || "").trim();
+      } catch { /* ignore */ }
+    }
+    const detail = String(result.error?.message || payloadDetail || result.stderr || result.stdout || "").trim();
     return {
       decision: "continue",
       reason: detail
