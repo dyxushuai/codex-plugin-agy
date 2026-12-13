@@ -7,6 +7,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { getCodexAvailability } from "../../lib/codex.mjs";
+import { isMainModule } from "../../lib/fs.mjs";
 import { interpolateTemplate, loadPromptTemplate } from "../../lib/prompts.mjs";
 import { resolveSandboxPolicy } from "../../lib/sandbox.mjs";
 import { getConfig } from "../../lib/state.mjs";
@@ -90,6 +91,14 @@ export function parseStopReviewOutput(rawOutput) {
   };
 }
 
+function stateReadFailure(error) {
+  const detail = error instanceof Error ? error.message : String(error);
+  return {
+    decision: "continue",
+    reason: `Codex stop-time review gate could not read workspace state/config (${detail}). Inspect or repair state.json before stopping.`
+  };
+}
+
 export function evaluateStopReviewGate(input = {}, options = {}) {
   const terminationReason = input.terminationReason ?? "";
   if (terminationReason && terminationReason !== "NO_TOOL_CALL") {
@@ -103,7 +112,12 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
   const cwd = input.cwd || input.workspacePaths?.[0] || process.cwd();
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const rootDir = options.rootDir ?? DEFAULT_ROOT_DIR;
-  const config = options.getConfigImpl ? options.getConfigImpl(workspaceRoot) : getConfig(workspaceRoot);
+  let config;
+  try {
+    config = (options.getConfigImpl ?? getConfig)(workspaceRoot);
+  } catch (error) {
+    return stateReadFailure(error);
+  }
 
   if (!config.stopReviewGate) {
     return {};
@@ -208,13 +222,12 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
   };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(process.argv[1], import.meta.url)) {
   try {
     const input = readHookInput();
     const output = evaluateStopReviewGate(input);
     process.stdout.write(`${JSON.stringify(output)}\n`);
   } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-    process.stdout.write("{}\n");
+    process.stdout.write(`${JSON.stringify(stateReadFailure(error))}\n`);
   }
 }

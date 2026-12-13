@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -77,34 +78,44 @@ test("createMcpServer handles initialize, notifications, ping, tools/list, and t
   assert.equal(unknownMethod.error.code, -32601);
 });
 
+async function readResponses(child, count) {
+  const responses = [];
+  const rl = readline.createInterface({ input: child.stdout });
+  const timer = setTimeout(() => rl.close(), 10000);
+  try {
+    for await (const line of rl) {
+      responses.push(JSON.parse(line));
+      if (responses.length === count) break;
+    }
+    assert.equal(responses.length, count);
+    return responses;
+  } finally {
+    clearTimeout(timer);
+    child.stdin.end();
+  }
+}
+
 test("mcp-server.mjs stdio subprocess responds to JSON-RPC and exits cleanly on stdin close", async () => {
   const dir = createTempDir("agy-mcp-sub-");
   try {
-    const child = spawn(process.execPath, [path.join(ROOT_DIR, "scripts", "mcp-server.mjs")], {
+    const link = path.join(dir, "mcp-link.mjs");
+    fs.symlinkSync(path.join(ROOT_DIR, "scripts", "mcp-server.mjs"), link);
+    const child = spawn(process.execPath, [link], {
       cwd: ROOT_DIR,
       env: { ...process.env, PLUGIN_DATA: dir },
       stdio: ["pipe", "pipe", "pipe"]
     });
 
-    const responses = [];
-    const rl = readline.createInterface({ input: child.stdout });
-    rl.on("line", (line) => {
-      if (line.trim()) {
-        responses.push(JSON.parse(line));
-      }
-    });
-
+    const closed = once(child, "close");
+    const pending = readResponses(child, 4);
     const send = (obj) => child.stdin.write(`${JSON.stringify(obj)}\n`);
     send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
     send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "status", arguments: { cwd: dir } } });
     child.stdin.write("{broken json\n");
-    child.stdin.end();
-
-    const exitCode = await new Promise((resolve) => child.on("close", resolve));
-    rl.close();
-
+    const responses = await pending;
+    const [exitCode] = await closed;
     assert.equal(exitCode, 0);
     assert.equal(responses.length, 4);
     const byId = new Map(responses.filter((r) => r.id != null).map((r) => [r.id, r]));
@@ -158,24 +169,17 @@ if (args[0] === "app-server") {
       env: { ...process.env, PLUGIN_DATA: dir, PATH: `${binDir}:${process.env.PATH}`, AGY_CODEX_SANDBOX: "danger-full-access" },
       stdio: ["pipe", "pipe", "pipe"]
     });
-    const order = [];
-    const rl = readline.createInterface({ input: child.stdout });
-    rl.on("line", (line) => {
-      if (line.trim()) {
-        order.push(JSON.parse(line));
-      }
-    });
-
+    const closed = once(child, "close");
+    const pending = readResponses(child, 3);
     const send = (obj) => child.stdin.write(`${JSON.stringify(obj)}\n`);
     send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
     send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "rescue", arguments: { cwd: dir, prompt: "slow" } } });
     send({ jsonrpc: "2.0", id: 3, method: "ping" });
-    child.stdin.end();
-    const exitCode = await new Promise((resolve) => child.on("close", resolve));
-    rl.close();
-
+    const order = await pending;
+    const [exitCode] = await closed;
     assert.equal(exitCode, 0);
     const ids = order.map((m) => m.id);
+    assert.equal(order.find((m) => m.id === 2).result.isError, false);
     assert.ok(ids.indexOf(3) !== -1 && ids.indexOf(2) !== -1 && ids.indexOf(3) < ids.indexOf(2));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -4,7 +4,6 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import readline from "node:readline";
-import { fileURLToPath } from "node:url";
 
 import {
   actionAdversarialReview,
@@ -21,6 +20,8 @@ import {
   loadBrokerSession,
   sendBrokerShutdown
 } from "../lib/broker-lifecycle.mjs";
+import { isMainModule } from "../lib/fs.mjs";
+import { runWithSessionContext } from "../lib/session-context.mjs";
 import { resolveWorkspaceRoot } from "../lib/workspace.mjs";
 
 const PLUGIN_MANIFEST = JSON.parse(
@@ -34,6 +35,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        sessionId: { type: "string" },
         cwd: { type: "string", description: "Working directory or repository path." },
         base: { type: "string", description: "Base Git ref to diff against." },
         scope: { type: "string", enum: ["auto", "working-tree", "branch"], description: "Review scope." },
@@ -49,6 +51,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        sessionId: { type: "string" },
         cwd: { type: "string" },
         base: { type: "string" },
         scope: { type: "string", enum: ["auto", "working-tree", "branch"] },
@@ -65,6 +68,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        sessionId: { type: "string" },
         cwd: { type: "string" },
         prompt: { type: "string", description: "Task instructions for Codex." },
         write: { type: "boolean", description: "Allow workspace edits instead of read-only mode." },
@@ -83,6 +87,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        sessionId: { type: "string" },
         cwd: { type: "string" },
         jobId: { type: "string" },
         all: { type: "boolean" },
@@ -98,6 +103,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        sessionId: { type: "string" },
         cwd: { type: "string" },
         jobId: { type: "string" }
       }
@@ -109,6 +115,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        sessionId: { type: "string" },
         cwd: { type: "string" },
         jobId: { type: "string" }
       }
@@ -133,6 +140,8 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        sessionId: { type: "string" },
+        transcriptPath: { type: "string" },
         cwd: { type: "string" },
         source: { type: "string", description: "Optional path to a .jsonl transcript." }
       }
@@ -142,6 +151,8 @@ export const MCP_TOOLS = [
 
 const MCP_TOOL_MAP = new Map(MCP_TOOLS.map((tool) => [tool.name, tool]));
 const MCP_SHUTDOWN_DRAIN_MS = 3000;
+// Leave time for direct app-server close (50 ms EOF + 500 ms TERM + 200 ms KILL).
+const MCP_ESCALATION_DRAIN_MS = 1000;
 
 function validateToolArguments(toolDef, rawArgs) {
   const input = rawArgs === undefined || rawArgs === null ? {} : rawArgs;
@@ -220,13 +231,13 @@ export function createMcpServer({
     }
 
     try {
-      const validatedArgs = toolDef ? validateToolArguments(toolDef, args) : (args ?? {});
+      const { sessionId, transcriptPath, ...validatedArgs } = toolDef ? validateToolArguments(toolDef, args) : (args ?? {});
       const effectiveCwd = validatedArgs.cwd ? path.resolve(process.cwd(), validatedArgs.cwd) : process.cwd();
       onWorkspaceTouched?.(resolveWorkspaceRoot(effectiveCwd));
       const callArgs = options.signal
         ? { ...validatedArgs, cwd: effectiveCwd, signal: options.signal }
         : { ...validatedArgs, cwd: effectiveCwd };
-      const outcome = await fn(callArgs);
+      const outcome = await runWithSessionContext({ sessionId, transcriptPath }, () => fn(callArgs));
       return {
         content: [{ type: "text", text: outcome.rendered ?? "" }],
         structuredContent: outcome.payload,
@@ -338,43 +349,44 @@ function runStdioServer() {
     }
   });
 
-  let shuttingDown = false;
   const activeRequests = new Set();
+  let shutdownPromise = null;
+  let escalated = false;
+  let escalationTimer;
+  let finishDrain;
 
-  async function shutdownAndExit(code = 0, { cancelActive = false } = {}) {
-    if (shuttingDown) {
-      return;
-    }
-    shuttingDown = true;
-    let drainTimer = null;
+  async function drainAndExit() {
+    let drainTimer;
     try {
-      if (cancelActive) {
-        cancelAll("MCP server shutting down.");
-        await Promise.race([
-          Promise.allSettled([...activeRequests]),
-          new Promise((resolve) => {
-            drainTimer = setTimeout(resolve, MCP_SHUTDOWN_DRAIN_MS);
-          })
-        ]);
-      } else {
-        await Promise.allSettled([...activeRequests]);
-      }
-      await shutdownTouchedWorkspaces(touchedWorkspaces).catch((error) => {
-        const message = error instanceof Error ? error.message : String(error);
-        process.stderr.write(`[codex-mcp] Shutdown cleanup error: ${message}\n`);
-      });
+      await Promise.race([
+        Promise.allSettled(activeRequests),
+        new Promise((resolve) => {
+          finishDrain = resolve;
+          drainTimer = setTimeout(resolve, MCP_SHUTDOWN_DRAIN_MS);
+        })
+      ]);
     } finally {
-      if (drainTimer) {
-        clearTimeout(drainTimer);
-      }
-      process.exit(code);
+      clearTimeout(drainTimer);
+      clearTimeout(escalationTimer);
+      finishDrain = null;
     }
+    await shutdownTouchedWorkspaces(touchedWorkspaces);
+    process.exit(0);
+  }
+
+  function shutdown(signal = false) {
+    cancelAll();
+    if (shutdownPromise && signal && !escalated && finishDrain) {
+      escalated = true;
+      escalationTimer = setTimeout(finishDrain, MCP_ESCALATION_DRAIN_MS);
+    }
+    shutdownPromise ??= drainAndExit();
   }
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
-    if (!trimmed) {
+    if (shutdownPromise || !trimmed) {
       return;
     }
     let task;
@@ -387,7 +399,7 @@ function runStdioServer() {
         return;
       }
       const response = await handleMessage(parsed);
-      if (response) {
+      if (response && !process.stdout.destroyed) {
         writeMessage(response);
       }
     })().finally(() => {
@@ -396,19 +408,13 @@ function runStdioServer() {
     activeRequests.add(task);
   });
 
-  rl.on("close", () => {
-    void shutdownAndExit(0, { cancelActive: false });
-  });
-
-  process.on("SIGTERM", () => {
-    void shutdownAndExit(0, { cancelActive: true });
-  });
-
-  process.on("SIGINT", () => {
-    void shutdownAndExit(0, { cancelActive: true });
-  });
+  rl.on("close", () => shutdown());
+  process.stdout.on("error", () => shutdown());
+  process.stdout.on("close", () => shutdown());
+  process.on("SIGTERM", () => shutdown(true));
+  process.on("SIGINT", () => shutdown(true));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(process.argv[1], import.meta.url)) {
   runStdioServer();
 }

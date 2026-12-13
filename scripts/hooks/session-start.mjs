@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
-import path from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
 
 import { getCodexAvailability } from "../../lib/codex.mjs";
+import { isMainModule } from "../../lib/fs.mjs";
 import { recordSessionContext } from "../../lib/session-context.mjs";
 import { getConfig } from "../../lib/state.mjs";
 import { resolveWorkspaceRoot } from "../../lib/workspace.mjs";
@@ -60,7 +59,7 @@ export function evaluateSessionStart(input = {}, options = {}) {
   };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(process.argv[1], import.meta.url)) {
   try {
     const input = readHookInput();
     const output = evaluateSessionStart(input);

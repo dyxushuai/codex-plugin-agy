@@ -246,15 +246,15 @@ async function main() {
     if (target) {
       send(target, message);
     }
-    if (message.method === "turn/completed" && activeStream) {
-      const threadId = message.params?.threadId ?? null;
-      if (!threadId || !activeStream.threadIds || activeStream.threadIds.has(threadId)) {
-        const finished = activeStream;
-        clearActiveStream(server, finished);
-        if (activeRequest?.token === finished.token) {
-          activeRequest = null;
-        }
-      }
+    if (message.method !== "turn/completed") return;
+    const threadId = message.params?.threadId;
+    if (!activeStream && activeRequest?.isStreaming) {
+      if (!threadId || threadId === activeRequest.params.threadId) activeRequest.streamCompleted = true;
+      else activeRequest.completedThreadIds.add(threadId);
+    } else if (activeStream && (!threadId || activeStream.threadIds.has(threadId))) {
+      const finished = activeStream;
+      clearActiveStream(server, finished);
+      if (activeRequest?.token === finished.token) activeRequest = null;
     }
   }
 
@@ -352,6 +352,8 @@ async function main() {
           method: message.method,
           params: message.params ?? {},
           isStreaming,
+          completedThreadIds: new Set(),
+          streamCompleted: false,
           disconnected: false,
           drainTimer: null
         };
@@ -364,32 +366,22 @@ async function main() {
           if (activeRequest?.token === token) {
             activeRequest = null;
           }
-          const threadId =
-            message.method === "review/start" && result?.reviewThreadId
-              ? result.reviewThreadId
-              : (req.params?.threadId ?? null);
-          const turnId = result?.turn?.id ?? null;
-          const inProgress = !result?.turn?.status || result.turn.status === "inProgress";
+          const orphaned = req.disconnected || socket.destroyed || !sockets.has(socket);
+          if (!orphaned) send(socket, { id: message.id, result });
 
-          if (req.disconnected || socket.destroyed || !sockets.has(socket)) {
-            if (isStreaming && inProgress) {
-              const stream = {
-                token, socket: null, threadId, turnId, orphaned: true, interruptSent: false, drainTimer: null,
-                threadIds: buildStreamThreadIds(message.method, req.params, result)
-              };
-              activeStream = stream;
-              interruptOrphanedStream(server, stream);
-            } else {
-              scheduleIdleShutdown(server);
-            }
+          const threadIds = buildStreamThreadIds(message.method, req.params, result);
+          const completed = req.streamCompleted || [...threadIds].some((id) => req.completedThreadIds.has(id));
+          const inProgress = !result?.turn?.status || result.turn.status === "inProgress";
+          if (isStreaming && inProgress && !completed) {
+            const reviewThreadId = message.method === "review/start" && result?.reviewThreadId;
+            activeStream = {
+              token, socket: orphaned ? null : socket, orphaned, threadIds,
+              threadId: reviewThreadId || req.params.threadId || null,
+              turnId: result?.turn?.id ?? null, interruptSent: false, drainTimer: null
+            };
+            if (orphaned) interruptOrphanedStream(server, activeStream);
           } else {
-            send(socket, { id: message.id, result });
-            if (isStreaming && inProgress) {
-              activeStream = {
-                token, socket, threadId, turnId, orphaned: false, interruptSent: false, drainTimer: null,
-                threadIds: buildStreamThreadIds(message.method, req.params, result)
-              };
-            }
+            scheduleIdleShutdown(server);
           }
         } catch (error) {
           clearRequestDrainTimer(req);

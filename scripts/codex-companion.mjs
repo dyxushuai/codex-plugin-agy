@@ -158,6 +158,9 @@ async function main() {
       if (options.write && options["read-only"]) {
         throw new Error("Choose either --write or --read-only.");
       }
+      if (options["read-only"] && options.sandbox !== undefined && options.sandbox !== "read-only") {
+        throw new Error(`Cannot combine --read-only with --sandbox "${options.sandbox}". Remove --sandbox or use --sandbox read-only.`);
+      }
       const cwd = resolveCommandCwd(options);
       const result = await actionTask({
         cwd,
@@ -167,7 +170,7 @@ async function main() {
         fresh: Boolean(options.fresh),
         model: options.model,
         effort: options.effort,
-        sandbox: options.sandbox ?? (options["read-only"] ? "read-only" : null),
+        sandbox: options["read-only"] ? "read-only" : options.sandbox,
         background: Boolean(options.background),
         ephemeral: Boolean(options.ephemeral),
         jobKind: options["job-kind"] ?? "task",

@@ -6,6 +6,18 @@
         "command": "node ./scripts/hooks/session-start.mjs",
         "timeout": 5
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "mcp_codex_companion_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/hooks/pre-tool-session.mjs",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   },
   "codex-stop-review-gate": {

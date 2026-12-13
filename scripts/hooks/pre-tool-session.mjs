@@ -1,0 +1,44 @@
+#!/usr/bin/env node
+
+import fs from "node:fs";
+import process from "node:process";
+
+import { isMainModule } from "../../lib/fs.mjs";
+import { recordSessionContext, resolveSessionContext } from "../../lib/session-context.mjs";
+import { resolveWorkspaceRoot } from "../../lib/workspace.mjs";
+
+export function evaluatePreToolSession(input = {}) {
+  const { conversationId, transcriptPath, workspacePaths, toolCall } = input;
+  const args = toolCall?.args ?? {};
+  const overwrite = {};
+  if (conversationId) {
+    const cwd = input.cwd || workspacePaths?.[0] || process.cwd();
+    try {
+      const root = resolveWorkspaceRoot(cwd);
+      const previous = transcriptPath ? null : resolveSessionContext(root, { ...process.env, AGY_CODEX_SESSION_ID: conversationId });
+      recordSessionContext(root, {
+        ...input, workspacePaths: workspacePaths ?? [cwd], transcriptPath: transcriptPath || previous?.transcriptPath
+      });
+    } catch (error) {
+      process.stderr.write(`Failed to record session context: ${error.message}\n`);
+    }
+    if (!Object.hasOwn(args, "sessionId")) {
+      overwrite.sessionId = conversationId;
+    }
+  }
+  if (toolCall?.name === "mcp_codex_companion_transfer" && transcriptPath &&
+      !Object.hasOwn(args, "source") && !Object.hasOwn(args, "transcriptPath")) {
+    overwrite.transcriptPath = transcriptPath;
+  }
+  return { decision: "allow", overwrite };
+}
+
+if (isMainModule(process.argv[1], import.meta.url)) {
+  try {
+    const input = JSON.parse(fs.readFileSync(0, "utf8").trim() || "{}");
+    process.stdout.write(`${JSON.stringify(evaluatePreToolSession(input))}\n`);
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    process.stdout.write('{"decision":"allow"}\n');
+  }
+}
