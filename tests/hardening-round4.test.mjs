@@ -12,10 +12,14 @@ import { actionTask } from "../lib/actions.mjs";
 import { CodexAppServerClient } from "../lib/app-server.mjs";
 import {
   clearBrokerSession,
+  clearBrokerSessionIfMatching,
   ensureBrokerSession,
   loadBrokerSession,
   probeBrokerEndpoint,
-  saveBrokerSession
+  resolveBrokerLockFile,
+  saveBrokerSession,
+  sendBrokerShutdown,
+  teardownBrokerSession
 } from "../lib/broker-lifecycle.mjs";
 import { getSessionRuntimeStatus } from "../lib/codex-auth.mjs";
 import { captureTurn } from "../lib/codex-turn.mjs";
@@ -129,7 +133,87 @@ test("shared brokers are isolated per CODEX_HOME across load, runtime status, an
     saveBrokerSession(dir, { endpoint: `unix:${sockA}`, pid: 1001 }, { ...process.env, CODEX_HOME: "./rel-home" });
     assert.equal(loadBrokerSession(dir, { ...process.env, CODEX_HOME: relHome })?.endpoint, `unix:${sockA}`);
     clearBrokerSession(dir, { ...process.env, CODEX_HOME: relHome });
+
+    // HOME override isolates default ~/.codex even when CODEX_HOME is unset/blank.
+    const fakeHome1 = path.join(dir, "uhome1");
+    const fakeHome2 = path.join(dir, "uhome2");
+    fs.mkdirSync(fakeHome1, { recursive: true });
+    fs.mkdirSync(fakeHome2, { recursive: true });
+    const envH1 = { ...process.env, HOME: fakeHome1, USERPROFILE: fakeHome1, CODEX_HOME: "" };
+    const envH2 = { ...process.env, HOME: fakeHome2, USERPROFILE: fakeHome2, CODEX_HOME: "" };
+    saveBrokerSession(dir, { endpoint: `unix:${sockA}`, pid: 1001 }, envH1);
+    assert.equal(loadBrokerSession(dir, envH1)?.endpoint, `unix:${sockA}`);
+    assert.equal(loadBrokerSession(dir, envH2), null);
+    assert.notEqual(resolveBrokerLockFile(dir, envH1), resolveBrokerLockFile(dir, envH2));
+
+    // Caller env PLUGIN_DATA isolates broker state directory and cleanup from parent process env.
+    const childData = path.join(dir, "pdata-child");
+    const envChildData = { ...process.env, PLUGIN_DATA: childData, CODEX_HOME: homeA };
+    saveBrokerSession(dir, { endpoint: `unix:${sockA}`, pid: 1001 }, envChildData);
+    assert.equal(loadBrokerSession(dir, envA), null);
+    assert.equal(loadBrokerSession(dir, envChildData)?.endpoint, `unix:${sockA}`);
+    assert.ok(resolveBrokerLockFile(dir, envChildData).startsWith(childData));
+    assert.equal(await clearBrokerSessionIfMatching(dir, `unix:${sockA}`, { env: envChildData }), true);
+    assert.equal(loadBrokerSession(dir, envChildData), null);
   });
+});
+
+test("ensureBrokerSession freezes canonical CODEX_HOME across symlink profile switch during startup", async (t) => {
+  const dir = makeTempDir("agy-r4-sym-");
+  const pdata = path.join(dir, "pdata");
+  const profA = path.join(dir, "prof-a");
+  const profB = path.join(dir, "prof-b");
+  const activeSym = path.join(dir, "active-home");
+  fs.mkdirSync(profA, { recursive: true });
+  fs.mkdirSync(profB, { recursive: true });
+  fs.symlinkSync(profA, activeSym);
+
+  const flipScript = path.join(dir, "fake-broker.mjs");
+  fs.writeFileSync(
+    flipScript,
+    `import fs from "node:fs"; import net from "node:net"; import path from "node:path";
+const args = process.argv.slice(2);
+const ep = args[args.indexOf("--endpoint") + 1].replace(/^unix:/, "");
+const tmpLink = path.join(${JSON.stringify(dir)}, "active-next");
+fs.symlinkSync(${JSON.stringify(profB)}, tmpLink);
+fs.renameSync(tmpLink, ${JSON.stringify(activeSym)});
+fs.writeFileSync(path.join(${JSON.stringify(dir)}, "child-home.txt"), process.env.CODEX_HOME || "");
+const srv = net.createServer((s) => {
+  let buf = "";
+  s.on("data", (c) => {
+    buf += String(c);
+    for (const line of buf.split("\\n").filter(Boolean)) {
+      const m = JSON.parse(line);
+      if (m.method === "broker/shutdown") {
+        s.write(JSON.stringify({ id: m.id, result: { shutdown: true, deferred: false } }) + "\\n");
+        srv.close(() => process.exit(0));
+      }
+    }
+  });
+});
+srv.listen(ep);
+`,
+    "utf8"
+  );
+
+  let session = null;
+  t.after(async () => {
+    if (session?.endpoint) {
+      await sendBrokerShutdown(session.endpoint, 500).catch(() => {});
+      teardownBrokerSession(session);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const envSym = { ...process.env, PLUGIN_DATA: pdata, CODEX_HOME: activeSym };
+  session = await ensureBrokerSession(dir, { env: envSym, scriptPath: flipScript, timeoutMs: 2000 });
+  assert.ok(session?.endpoint);
+  const realA = fs.realpathSync(profA);
+  const realB = fs.realpathSync(profB);
+  assert.equal(session.codexHome, realA);
+  assert.equal(fs.readFileSync(path.join(dir, "child-home.txt"), "utf8"), realA);
+  assert.equal(loadBrokerSession(dir, { ...process.env, PLUGIN_DATA: pdata, CODEX_HOME: realA })?.endpoint, session.endpoint);
+  assert.equal(loadBrokerSession(dir, { ...process.env, PLUGIN_DATA: pdata, CODEX_HOME: realB }), null);
 });
 
 test("probeBrokerEndpoint treats non-stale errors as inconclusive and preserves live broker files", async (t) => {
