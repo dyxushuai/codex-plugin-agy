@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { actionCancel, actionTask } from "../lib/actions.mjs";
+import { actionCancel, actionSetup, actionTask } from "../lib/actions.mjs";
 import { CodexAppServerClient } from "../lib/app-server.mjs";
 import {
   clearBrokerSession,
@@ -25,6 +25,7 @@ import {
 import { getSessionRuntimeStatus } from "../lib/codex-auth.mjs";
 import { captureTurn } from "../lib/codex-turn.mjs";
 import { collectTouchedFiles } from "../lib/codex-items.mjs";
+import { executeTaskRun } from "../lib/job-runner.mjs";
 import { renderTaskResult } from "../lib/render.mjs";
 import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
 import { createJobFiles, ensureStateDir, resolveStateDir } from "../lib/state.mjs";
@@ -601,4 +602,124 @@ test("actionCancel from a subdirectory interrupts the job's original relative CO
       assert.deepEqual(interrupts, [{ threadId: "th-sub", turnId: "tu-sub" }]);
     }
   );
+});
+
+async function startRpcMock(t, sockPath, onRequest) {
+  const srv = net.createServer((socket) => {
+    let buf = "";
+    socket.on("data", (chunk) => {
+      buf += String(chunk);
+      let idx;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined) onRequest(socket, msg);
+      }
+    });
+  });
+  await new Promise((resolve) => srv.listen(sockPath, resolve));
+  t.after(() => new Promise((resolve) => srv.close(resolve)));
+  return srv;
+}
+
+test("foreground executeTaskRun and MCP shutdown stay pinned to captured CODEX_HOME across symlink switch", async (t) => {
+  const dir = makeTempDir("agy-r4-fgpin-");
+  const binDir = path.join(dir, "bin");
+  const pdata = path.join(dir, "pdata");
+  const profA = path.join(dir, "prof-a");
+  const profB = path.join(dir, "prof-b");
+  const activeSym = path.join(dir, "active-home");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(profA, { recursive: true });
+  fs.mkdirSync(profB, { recursive: true });
+  fs.symlinkSync(profA, activeSym);
+  fs.writeFileSync(path.join(binDir, "bwrap"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(binDir, "codex"), "#!/bin/sh\necho codex-cli 0.99.0\n", { mode: 0o755 });
+  t.after(() => {
+    resetBwrapProbeCache();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const hits = { a: 0, b: 0, shutA: 0, shutB: 0 };
+  const sockA = path.join(dir, "a.sock");
+  const sockB = path.join(dir, "b.sock");
+  for (const [k, sock] of [["a", sockA], ["b", sockB]]) {
+    const shutKey = k === "a" ? "shutA" : "shutB";
+    await startRpcMock(t, sock, (socket, msg) => {
+      if (msg.method === "initialize") socket.write(`${JSON.stringify({ id: msg.id, result: {} })}\n`);
+      else if (msg.method === "broker/shutdown") {
+        hits[shutKey] += 1;
+        socket.write(`${JSON.stringify({ id: msg.id, result: { shutdown: true, deferred: false } })}\n`);
+      } else if (msg.method === "thread/start") {
+        hits[k] += 1;
+        socket.write(`${JSON.stringify({ id: msg.id, result: { thread: { id: `th-${k}` }, sandbox: { type: "readOnly" } } })}\n`);
+      } else if (msg.method === "thread/name/set") socket.write(`${JSON.stringify({ id: msg.id, result: {} })}\n`);
+      else if (msg.method === "turn/start") {
+        socket.write(`${JSON.stringify({ id: msg.id, result: { turn: { id: `tu-${k}`, status: "inProgress" } } })}\n`);
+        socket.write(`${JSON.stringify({ method: "item/completed", params: { threadId: `th-${k}`, turnId: `tu-${k}`, item: { type: "agentMessage", phase: "final_answer", text: `from-${k}` } } })}\n`);
+        socket.write(`${JSON.stringify({ method: "turn/completed", params: { threadId: `th-${k}`, turnId: `tu-${k}`, item: {}, turn: { id: `tu-${k}`, status: "completed" } } })}\n`);
+      }
+    });
+  }
+
+  await withEnv({ PLUGIN_DATA: pdata, PATH: `${binDir}:${process.env.PATH}`, CODEX_HOME: activeSym, AGY_CODEX_SANDBOX: "read-only" }, async () => {
+    resetBwrapProbeCache();
+    const realDir = fs.realpathSync.native(dir);
+    const realA = fs.realpathSync.native(profA);
+    const realB = fs.realpathSync.native(profB);
+    saveBrokerSession(realDir, { endpoint: `unix:${sockA}`, pid: process.pid }, { ...process.env, CODEX_HOME: realA });
+    saveBrokerSession(realDir, { endpoint: `unix:${sockB}`, pid: process.pid }, { ...process.env, CODEX_HOME: realB });
+
+    const touched = new Map();
+    const srv = createMcpServer({
+      onWorkspaceTouched(ws, home = null) { touched.set(`${ws}\0${home ?? ""}`, { workspaceRoot: ws, codexHome: home }); },
+      actions: { setup: async () => ({ rendered: "ok", payload: {}, exitStatus: 0 }) }
+    });
+    await srv.handleMessage({ id: 1, method: "tools/call", params: { name: "setup", arguments: { cwd: realDir } } });
+
+    const tmpLink = path.join(dir, "active-next");
+    fs.symlinkSync(profB, tmpLink);
+    fs.renameSync(tmpLink, activeSym);
+
+    const taskOut = await executeTaskRun({ cwd: realDir, prompt: "frozen", write: false, brokerCodexHome: realA });
+    assert.equal(taskOut.payload.rawOutput, "from-a");
+    assert.equal(hits.a, 1);
+    assert.equal(hits.b, 0);
+
+    await shutdownTouchedWorkspaces(touched.values());
+    assert.equal(hits.shutA, 1);
+    assert.equal(hits.shutB, 0);
+    assert.equal(loadBrokerSession(realDir, { ...process.env, CODEX_HOME: realA }), null);
+    assert.ok(loadBrokerSession(realDir, { ...process.env, CODEX_HOME: realB }));
+  });
+});
+
+test("actionSetup from repository subdirectory checks auth against workspace-root broker", async (t) => {
+  const dir = makeTempDir("agy-r4-setup-");
+  const repo = path.join(dir, "repo");
+  const subDir = path.join(repo, "apps", "web");
+  const binDir = path.join(dir, "bin");
+  const pdata = path.join(dir, "pdata");
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(path.join(repo, "rel-home"), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  assert.equal(spawnSync("git", ["init", "-q", repo], { encoding: "utf8" }).status, 0);
+  fs.writeFileSync(path.join(binDir, "codex"), "#!/bin/sh\necho codex-cli 0.99.0\n", { mode: 0o755 });
+  const sockPath = path.join(dir, "root.sock");
+  await startRpcMock(t, sockPath, (socket, msg) => {
+    if (msg.method === "initialize") socket.write(`${JSON.stringify({ id: msg.id, result: {} })}\n`);
+    else if (msg.method === "account/read") socket.write(`${JSON.stringify({ id: msg.id, result: { account: { type: "chatgpt", email: "root@example.com" }, requiresOpenaiAuth: true } })}\n`);
+    else if (msg.method === "config/read") socket.write(`${JSON.stringify({ id: msg.id, result: { config: {} } })}\n`);
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  await withEnv({ PLUGIN_DATA: pdata, PATH: `${binDir}:${process.env.PATH}`, CODEX_HOME: "./rel-home" }, async () => {
+    const realRepo = fs.realpathSync.native(repo);
+    saveBrokerSession(realRepo, { endpoint: `unix:${sockPath}`, pid: process.pid }, { ...process.env, CODEX_HOME: "./rel-home" });
+    const out = await actionSetup({ cwd: subDir });
+    assert.equal(out.payload.auth.loggedIn, true);
+    assert.match(out.payload.auth.detail, /root@example\.com/);
+  });
 });

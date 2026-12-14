@@ -18,6 +18,7 @@ import {
 import {
   cleanupBrokerSessionIfMatching,
   loadBrokerSession,
+  resolveCodexHomeScope,
   sendBrokerShutdown
 } from "../lib/broker-lifecycle.mjs";
 import { isMainModule } from "../lib/fs.mjs";
@@ -254,7 +255,8 @@ export function createMcpServer({
         );
       }
       const effectiveCwd = validatedArgs.cwd ? path.resolve(process.cwd(), validatedArgs.cwd) : process.cwd();
-      onWorkspaceTouched?.(resolveWorkspaceRoot(effectiveCwd));
+      const workspaceRoot = resolveWorkspaceRoot(effectiveCwd);
+      onWorkspaceTouched?.(workspaceRoot, resolveCodexHomeScope(process.env, workspaceRoot).codexHome);
       const callArgs = options.signal
         ? { ...validatedArgs, cwd: effectiveCwd, signal: options.signal }
         : { ...validatedArgs, cwd: effectiveCwd };
@@ -328,30 +330,25 @@ export function createMcpServer({
 }
 
 export async function shutdownTouchedWorkspaces(workspaces, options = {}) {
-  for (const workspaceRoot of workspaces) {
+  const baseEnv = options.env ?? process.env;
+  for (const entry of workspaces) {
+    const workspaceRoot = typeof entry === "string" ? entry : entry?.workspaceRoot;
+    const codexHome = typeof entry === "object" && typeof entry?.codexHome === "string" && entry.codexHome.length > 0
+      ? entry.codexHome
+      : null;
+    if (!workspaceRoot) continue;
+    const effectiveEnv = codexHome ? { ...baseEnv, CODEX_HOME: codexHome } : baseEnv;
     try {
-      const brokerSession = loadBrokerSession(workspaceRoot, options.env);
-      if (!brokerSession?.endpoint) {
-        continue;
-      }
+      const brokerSession = loadBrokerSession(workspaceRoot, effectiveEnv);
+      if (!brokerSession?.endpoint) continue;
       const res = await sendBrokerShutdown(brokerSession.endpoint, options.shutdownTimeoutMs).catch(() => ({
-        ok: false,
-        shutdown: false,
-        deferred: false,
-        stale: false,
-        reason: "error"
+        ok: false, shutdown: false, deferred: false, stale: false, reason: "error"
       }));
-      if (!res.shutdown && !res.stale) {
-        continue;
-      }
-      await cleanupBrokerSessionIfMatching(workspaceRoot, brokerSession, { ...options.lockOptions, env: options.env });
+      if (!res.shutdown && !res.stale) continue;
+      await cleanupBrokerSessionIfMatching(workspaceRoot, brokerSession, { ...options.lockOptions, env: effectiveEnv });
     } catch (error) {
-      if (options.onError) {
-        options.onError(workspaceRoot, error);
-      } else {
-        const message = error instanceof Error ? error.message : String(error);
-        process.stderr.write(`[codex-mcp] Failed to clean up broker for ${workspaceRoot}: ${message}\n`);
-      }
+      if (options.onError) options.onError(workspaceRoot, error);
+      else process.stderr.write(`[codex-mcp] Failed to clean up broker for ${workspaceRoot}: ${error instanceof Error ? error.message : String(error)}\n`);
     }
   }
 }
@@ -361,12 +358,10 @@ function writeMessage(msg) {
 }
 
 function runStdioServer() {
-  const touchedWorkspaces = new Set();
+  const touchedWorkspaces = new Map();
   const { handleMessage, cancelAll } = createMcpServer({
-    onWorkspaceTouched(workspaceRoot) {
-      if (workspaceRoot) {
-        touchedWorkspaces.add(workspaceRoot);
-      }
+    onWorkspaceTouched(workspaceRoot, codexHome = null) {
+      if (workspaceRoot) touchedWorkspaces.set(`${workspaceRoot}\0${codexHome ?? ""}`, { workspaceRoot, codexHome });
     }
   });
 
@@ -391,7 +386,7 @@ function runStdioServer() {
       clearTimeout(escalationTimer);
       finishDrain = null;
     }
-    await shutdownTouchedWorkspaces(touchedWorkspaces);
+    await shutdownTouchedWorkspaces(touchedWorkspaces.values());
     process.exit(0);
   }
 
