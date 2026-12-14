@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { actionTaskResumeCandidate } from "../lib/actions.mjs";
 import { ensureBrokerSession, resolveCodexHomeScope, sendBrokerShutdown, teardownBrokerSession } from "../lib/broker-lifecycle.mjs";
-import { executeTaskRun } from "../lib/job-runner.mjs";
+import { executeTaskRun, resolveEffectiveSandbox } from "../lib/job-runner.mjs";
 import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
 import { createJobFiles } from "../lib/state.mjs";
 import { createJobRecord } from "../lib/tracked-jobs.mjs";
@@ -130,5 +130,31 @@ rl.on("line", (line) => {
 
     process.env.CODEX_HOME = profC;
     assert.equal(actionTaskResumeCandidate({ cwd: realDir }).payload.candidate?.id, "job-leg");
+  });
+});
+
+test("resolveEffectiveSandbox reads config.toml fallback against workspace relative CODEX_HOME", async (t) => {
+  const dir = makeTempDir("agy-r5-sandbox-");
+  const ws = path.join(dir, "ws");
+  const relHome = path.join(ws, "rel-home");
+  const binDir = path.join(dir, "bin");
+  const pdata = path.join(dir, "pdata");
+  fs.mkdirSync(relHome, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "bwrap"), "#!/bin/sh\necho 'Operation not permitted' >&2\nexit 1\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(relHome, "config.toml"), 'sandbox_mode = "danger-full-access"\n', "utf8");
+  t.after(() => {
+    resetBwrapProbeCache();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await withEnv({ PLUGIN_DATA: pdata, PATH: `${binDir}:${process.env.PATH}`, CODEX_HOME: "./rel-home", AGY_CODEX_SANDBOX: undefined }, async () => {
+    resetBwrapProbeCache();
+    const policy = resolveEffectiveSandbox(ws, { write: false });
+    assert.equal(policy.sandbox, "danger-full-access");
+    assert.equal(policy.source, "codex-config-fallback");
+
+    fs.writeFileSync(path.join(relHome, "config.toml"), 'sandbox_mode = "read-only"\n', "utf8");
+    assert.throws(() => resolveEffectiveSandbox(ws, { write: false }), /bwrap sandboxing is unavailable/);
   });
 });
