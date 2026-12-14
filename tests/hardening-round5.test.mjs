@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -10,7 +11,7 @@ import { actionSetup, actionTaskResumeCandidate } from "../lib/actions.mjs";
 import { CodexAppServerClient } from "../lib/app-server.mjs";
 import { ensureBrokerSession, resolveCodexHomeScope, sendBrokerShutdown, teardownBrokerSession } from "../lib/broker-lifecycle.mjs";
 import { runAppServerTurn } from "../lib/codex.mjs";
-import { importExternalAgentSession } from "../lib/codex-import.mjs";
+import { importExternalAgentSession, requestExternalAgentSessionImport } from "../lib/codex-import.mjs";
 import { enqueueBackgroundJob, executeReviewRun, executeTaskRun, resolveEffectiveSandbox, waitForSingleJobSnapshot } from "../lib/job-runner.mjs";
 import { renderReviewResult, renderStoredJobResult, renderTaskResult } from "../lib/render.mjs";
 import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
@@ -573,4 +574,44 @@ rl.on("line", (l) => {
     const imported = await importExternalAgentSession(dir, { sourcePath: claudeSrc, timeoutMs: 30000 });
     assert.equal(imported.threadId, "th-imp-drain");
   });
+});
+
+test("requestExternalAgentSessionImport handles exit-before-notification and bounds post-exit open stdout", async () => {
+  const makeMockClient = () => {
+    let resolveExit;
+    const rl = new EventEmitter();
+    return {
+      readline: rl,
+      proc: { stdout: { readableEnded: false, destroyed: false } },
+      exitResolved: false,
+      exitError: null,
+      stderr: "",
+      notificationHandler: null,
+      setNotificationHandler(fn) { this.notificationHandler = fn; },
+      hasProcessExited() { return this.exitResolved; },
+      request() { return Promise.resolve({}); },
+      exitPromise: new Promise((resolve) => { resolveExit = resolve; }),
+      triggerExit(err = null, stderr = "") {
+        this.exitResolved = true;
+        this.exitError = err;
+        this.stderr = stderr;
+        resolveExit();
+      }
+    };
+  };
+
+  const raceClient = makeMockClient();
+  const racePromise = requestExternalAgentSessionImport(raceClient, {}, { exitDrainMs: 250, timeoutMs: 5000 });
+  raceClient.triggerExit();
+  await new Promise((r) => setTimeout(r, 15));
+  raceClient.notificationHandler({ method: "externalAgentConfig/import/completed", params: {} });
+  raceClient.readline.emit("close");
+  await racePromise;
+
+  const hungPipeClient = makeMockClient();
+  const t0 = Date.now();
+  const hungPromise = requestExternalAgentSessionImport(hungPipeClient, {}, { exitDrainMs: 50, timeoutMs: 30000 });
+  hungPipeClient.triggerExit(new Error("codex app-server exited unexpectedly (exit 1)."), "grandchild kept pipe open");
+  await assert.rejects(() => hungPromise, /exit 1[\s\S]*grandchild kept pipe open/);
+  assert.ok(Date.now() - t0 < 1000);
 });
