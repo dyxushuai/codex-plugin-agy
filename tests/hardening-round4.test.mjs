@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { actionTask } from "../lib/actions.mjs";
+import { actionCancel, actionTask } from "../lib/actions.mjs";
 import { CodexAppServerClient } from "../lib/app-server.mjs";
 import {
   clearBrokerSession,
@@ -17,6 +17,7 @@ import {
   loadBrokerSession,
   probeBrokerEndpoint,
   resolveBrokerLockFile,
+  resolveCodexHomeScope,
   saveBrokerSession,
   sendBrokerShutdown,
   teardownBrokerSession
@@ -26,7 +27,8 @@ import { captureTurn } from "../lib/codex-turn.mjs";
 import { collectTouchedFiles } from "../lib/codex-items.mjs";
 import { renderTaskResult } from "../lib/render.mjs";
 import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
-import { ensureStateDir, resolveStateDir } from "../lib/state.mjs";
+import { createJobFiles, ensureStateDir, resolveStateDir } from "../lib/state.mjs";
+import { createJobRecord } from "../lib/tracked-jobs.mjs";
 import { extractAgyConversationForTransfer } from "../lib/transcript.mjs";
 import { evaluatePreToolSession } from "../scripts/hooks/pre-tool-session.mjs";
 import { createMcpServer, shutdownTouchedWorkspaces } from "../scripts/mcp-server.mjs";
@@ -502,4 +504,101 @@ if (args[0] === "app-server") {
   );
 
   assert.match(renderTaskResult({ rawOutput: "ok", sandboxWarning: "Host blocks bwrap" }), /^Note: Host blocks bwrap\n\nok/);
+});
+
+test("resolveCodexHomeScope preserves symlink/.. realpath order and path whitespace", (t) => {
+  const dir = makeTempDir("agy-r4-realpath-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const accountsDir = path.join(dir, "accounts");
+  const profilesDir = path.join(dir, "profiles");
+  const activeDir = path.join(accountsDir, "active");
+  const accountsHome = path.join(accountsDir, "home");
+  const profilesHome = path.join(profilesDir, "home");
+  const spacedDir = path.join(dir, "spaced ");
+  fs.mkdirSync(activeDir, { recursive: true });
+  fs.mkdirSync(accountsHome, { recursive: true });
+  fs.mkdirSync(profilesHome, { recursive: true });
+  fs.mkdirSync(spacedDir, { recursive: true });
+  fs.symlinkSync(activeDir, path.join(profilesDir, "link"));
+
+  const dotdotHome = `${profilesDir}${path.sep}link${path.sep}..${path.sep}home`;
+  assert.equal(resolveCodexHomeScope({ CODEX_HOME: dotdotHome }, dir).codexHome, fs.realpathSync.native(accountsHome));
+
+  const missingLeaf = `${profilesDir}${path.sep}link${path.sep}..${path.sep}new-home`;
+  assert.equal(
+    resolveCodexHomeScope({ CODEX_HOME: missingLeaf }, dir).codexHome,
+    path.join(fs.realpathSync.native(accountsDir), "new-home")
+  );
+
+  assert.equal(resolveCodexHomeScope({ CODEX_HOME: spacedDir }, dir).codexHome, fs.realpathSync.native(spacedDir));
+});
+
+test("actionCancel from a subdirectory interrupts the job's original relative CODEX_HOME broker", async (t) => {
+  const dir = makeTempDir("agy-r4-subcancel-");
+  const repo = path.join(dir, "repo");
+  const subDir = path.join(repo, "packages", "sub");
+  const relHome = path.join(repo, "rel-home");
+  const subRelHome = path.join(subDir, "rel-home");
+  const binDir = path.join(dir, "bin");
+  const pdata = path.join(dir, "pdata");
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(relHome, { recursive: true });
+  fs.mkdirSync(subRelHome, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  const gitInit = spawnSync("git", ["init", "-q", repo], { encoding: "utf8" });
+  assert.equal(gitInit.status, 0, gitInit.stderr);
+  fs.writeFileSync(path.join(binDir, "codex"), "#!/bin/sh\necho codex-cli 0.99.0\n", { mode: 0o755 });
+
+  const sockPath = path.join(dir, "orig-broker.sock");
+  const interrupts = [];
+  const server = net.createServer((socket) => {
+    let buf = "";
+    socket.on("data", (chunk) => {
+      buf += String(chunk);
+      let idx;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") socket.write(`${JSON.stringify({ id: msg.id, result: {} })}\n`);
+        else if (msg.method === "turn/interrupt") {
+          interrupts.push(msg.params);
+          socket.write(`${JSON.stringify({ id: msg.id, result: {} })}\n`);
+        }
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(sockPath, resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await withEnv(
+    { PLUGIN_DATA: pdata, PATH: `${binDir}:${process.env.PATH}`, CODEX_HOME: "./rel-home", AGY_CODEX_SESSION_ID: "s-sub" },
+    async () => {
+      const realRepo = fs.realpathSync.native(repo);
+      const brokerEnv = { ...process.env, CODEX_HOME: "./rel-home" };
+      saveBrokerSession(realRepo, { endpoint: `unix:${sockPath}`, pid: process.pid }, brokerEnv);
+      const job = createJobRecord({
+        id: "task-sub-1",
+        kind: "task",
+        jobClass: "task",
+        title: "Sub cancel",
+        executionMode: "foreground",
+        status: "running",
+        phase: "running",
+        workspaceRoot: realRepo,
+        threadId: "th-sub",
+        turnId: "tu-sub"
+      });
+      createJobFiles(realRepo, job.id, job);
+
+      const cancelled = await actionCancel({ cwd: subDir, jobId: job.id });
+      assert.equal(cancelled.payload.status, "cancelled");
+      assert.equal(cancelled.payload.turnInterrupted, true);
+      assert.deepEqual(interrupts, [{ threadId: "th-sub", turnId: "tu-sub" }]);
+    }
+  );
 });
