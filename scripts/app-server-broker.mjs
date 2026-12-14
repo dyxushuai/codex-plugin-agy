@@ -95,7 +95,11 @@ async function main() {
   let activeStream = null;
   let idleTimer = null;
   let shuttingDown = false;
+  let shutdownPromise = null;
+  let serverClosePromise = null;
   const sockets = new Set();
+  const closeServerOnce = (server) =>
+    (serverClosePromise ??= server.listening ? new Promise((r) => server.close(() => r())) : Promise.resolve());
 
   function clearIdleTimer() {
     if (idleTimer) {
@@ -112,47 +116,38 @@ async function main() {
   }
 
   async function shutdown(server, { forceCloseSockets = false, skipClearSession = false } = {}) {
-    if (shuttingDown) {
-      return;
-    }
+    if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
     clearIdleTimer();
-    clearRequestDrainTimer(activeRequest);
-    if (activeStream?.drainTimer) {
-      clearTimeout(activeStream.drainTimer);
-      activeStream.drainTimer = null;
-    }
-    for (const socket of sockets) {
-      if (forceCloseSockets) {
-        socket.destroy();
-      } else {
-        socket.end();
+    closeServerOnce(server);
+    shutdownPromise = (async () => {
+      clearRequestDrainTimer(activeRequest);
+      if (activeStream?.drainTimer) {
+        clearTimeout(activeStream.drainTimer);
+        activeStream.drainTimer = null;
       }
-    }
-    if (!forceCloseSockets && sockets.size > 0) {
-      setTimeout(() => {
-        for (const socket of sockets) {
-          socket.destroy();
+      for (const socket of sockets) {
+        if (forceCloseSockets) socket.destroy();
+        else socket.end();
+      }
+      if (!forceCloseSockets && sockets.size > 0) {
+        setTimeout(() => { for (const s of sockets) s.destroy(); }, 100).unref?.();
+      }
+      await appClient.close().catch(() => {});
+      await closeServerOnce(server);
+      for (const targetFile of [listenTarget.kind === "unix" ? listenTarget.path : null, pidFile, logFile]) {
+        if (targetFile && fs.existsSync(targetFile)) {
+          try { fs.unlinkSync(targetFile); } catch { /* ignore cleanup race */ }
         }
-      }, 100).unref?.();
-    }
-    await appClient.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
-    for (const targetFile of [listenTarget.kind === "unix" ? listenTarget.path : null, pidFile, logFile]) {
-      if (targetFile && fs.existsSync(targetFile)) {
-        try { fs.unlinkSync(targetFile); } catch { /* ignore cleanup race */ }
       }
-    }
-    if (rawSessionDir && fs.existsSync(rawSessionDir)) {
-      try { fs.rmdirSync(rawSessionDir); } catch { /* ignore non-empty or missing */ }
-    }
-    if (!skipClearSession) {
-      try {
-        await clearBrokerSessionIfMatching(cwd, endpoint);
-      } catch {
-        // Best-effort cleanup for matching broker session metadata.
+      if (rawSessionDir && fs.existsSync(rawSessionDir)) {
+        try { fs.rmdirSync(rawSessionDir); } catch { /* ignore non-empty or missing */ }
       }
-    }
+      if (!skipClearSession) {
+        try { await clearBrokerSessionIfMatching(cwd, endpoint); } catch { /* best-effort */ }
+      }
+    })();
+    return shutdownPromise;
   }
 
   function scheduleIdleShutdown(server) {
@@ -259,6 +254,10 @@ async function main() {
   }
 
   const server = net.createServer((socket) => {
+    if (shuttingDown) {
+      socket.destroy();
+      return;
+    }
     sockets.add(socket);
     clearIdleTimer();
     socket.setEncoding("utf8");
@@ -284,6 +283,16 @@ async function main() {
           continue;
         }
 
+        if (shuttingDown) {
+          if (message.id !== undefined) {
+            send(socket, {
+              id: message.id,
+              error: buildJsonRpcError(BROKER_BUSY_RPC_CODE, "Shared Codex broker is shutting down.")
+            });
+          }
+          continue;
+        }
+
         if (message.id !== undefined && message.method === "initialize") {
           send(socket, { id: message.id, result: { userAgent: "codex-plugin-agy-broker" } });
           continue;
@@ -302,11 +311,10 @@ async function main() {
             send(socket, { id: message.id, result: { shutdown: false, deferred: true, reason: "busy" } });
             continue;
           }
-          try {
-            await clearBrokerSessionIfMatching(cwd, endpoint);
-          } catch {
-            // Best-effort cleanup before acknowledging shutdown.
-          }
+          shuttingDown = true;
+          clearIdleTimer();
+          closeServerOnce(server);
+          try { await clearBrokerSessionIfMatching(cwd, endpoint); } catch {}
           send(socket, { id: message.id, result: { shutdown: true, deferred: false } });
           await shutdown(server, { skipClearSession: true });
           process.exit(0);
