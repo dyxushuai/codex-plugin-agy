@@ -152,11 +152,12 @@ export const MCP_TOOLS = [
 
 const MCP_TOOL_MAP = new Map(MCP_TOOLS.map((tool) => [tool.name, tool]));
 
-function requiresMcpSessionId(name, args = {}) {
+function requiresMcpSessionId(name, args = {}, transcriptPath = null) {
   if (name === "result" || name === "cancel") return true;
   if (name === "status") return !args.all;
   if (name === "rescue") return Boolean(args.resume || args.background);
   if (name === "review" || name === "adversarial_review") return Boolean(args.background);
+  if (name === "transfer") return !args.source && !transcriptPath;
   return false;
 }
 const MCP_SHUTDOWN_DRAIN_MS = 3000;
@@ -249,7 +250,7 @@ export function createMcpServer({
 
     try {
       const { sessionId, transcriptPath, ...validatedArgs } = toolDef ? validateToolArguments(toolDef, args) : (args ?? {});
-      if (requiresMcpSessionId(name, validatedArgs) && !(sessionId ?? getSessionId())) {
+      if (requiresMcpSessionId(name, validatedArgs, transcriptPath) && !(sessionId ?? getSessionId())) {
         throw new Error(
           `Missing conversation sessionId for MCP tool "${name}". Ensure the PreToolUse session hook is enabled or pass sessionId explicitly (or all: true for status).`
         );

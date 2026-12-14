@@ -7,12 +7,15 @@ import { isMainModule } from "../../lib/fs.mjs";
 import { recordSessionContext, resolveSessionContext } from "../../lib/session-context.mjs";
 import { resolveWorkspaceRoot } from "../../lib/workspace.mjs";
 
-function requiresBoundSession(toolName, args = {}) {
+function requiresBoundSession(toolName, args = {}, transcriptPath = null) {
   if (toolName === "mcp_codex_companion_result" || toolName === "mcp_codex_companion_cancel") return true;
   if (toolName === "mcp_codex_companion_status") return !args.all;
   if (toolName === "mcp_codex_companion_rescue") return Boolean(args.resume || args.background);
   if (toolName === "mcp_codex_companion_review" || toolName === "mcp_codex_companion_adversarial_review") {
     return Boolean(args.background);
+  }
+  if (toolName === "mcp_codex_companion_transfer") {
+    return !args.source && !args.transcriptPath && !transcriptPath;
   }
   return false;
 }
@@ -21,7 +24,7 @@ export function evaluatePreToolSession(input = {}) {
   const { conversationId, transcriptPath, workspacePaths, toolCall } = input;
   const args = toolCall?.args ?? {};
   const hostSessionId = typeof conversationId === "string" ? conversationId.trim() : "";
-  if (!hostSessionId && requiresBoundSession(toolCall?.name, args)) {
+  if (!hostSessionId && requiresBoundSession(toolCall?.name, args, transcriptPath)) {
     return {
       decision: "deny",
       reason: "Missing Antigravity conversationId for session-scoped Codex tool."

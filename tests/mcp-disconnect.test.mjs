@@ -104,14 +104,14 @@ for (const disconnect of ["stdin", "stdout"]) {
 }
 
 for (const signal of [null, "SIGINT", "SIGTERM"]) {
-  test(`MCP bounds a stuck initialization on EOF${signal ? " followed by " + signal : ""}`, { timeout: 15000 }, async (t) => {
-    const { child, closed } = await startWrite(t, { stallInit: true, signal });
+  test(`MCP aborts a stuck initialization promptly on EOF${signal ? " followed by " + signal : ""}`, { timeout: 15000 }, async (t) => {
+    const { child, job, closed } = await startWrite(t, { stallInit: true, signal });
     const start = Date.now();
     child.stdin.end();
     assert.deepEqual(await closed, [0, null]);
     const elapsed = Date.now() - start;
-    assert.ok(elapsed >= (signal ? 750 : 2800), `drain cut short after ${elapsed}ms`);
-    assert.ok(elapsed < (signal ? 2200 : 5000), `drain took ${elapsed}ms`);
+    assert.ok(elapsed < 1500, `stuck init took ${elapsed}ms`);
+    assert.equal(job().status, "failed");
   });
 }
 
@@ -122,6 +122,7 @@ test("a detached write worker finishes its turn after MCP disconnects", { timeou
   assert.equal(job().status, "running");
   assert.equal(job().sessionId, "chat");
   const turn = { id: "pending", status: "completed" };
+  socket.write(JSON.stringify({ method: "item/completed", params: { threadId: "thread", turnId: "pending", item: { type: "agentMessage", phase: "final_answer", text: "Detached write done." } } }) + "\n");
   socket.write(JSON.stringify({ method: "turn/completed", params: { threadId: "thread", turn } }) + "\n");
   for (let i = 0; i < 500 && job().status === "running"; i++) await delay(10);
   assert.equal(job().status, "completed");

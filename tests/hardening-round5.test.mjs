@@ -6,12 +6,18 @@ import path from "node:path";
 import test from "node:test";
 
 import { actionTaskResumeCandidate } from "../lib/actions.mjs";
+import { CodexAppServerClient } from "../lib/app-server.mjs";
 import { ensureBrokerSession, resolveCodexHomeScope, sendBrokerShutdown, teardownBrokerSession } from "../lib/broker-lifecycle.mjs";
+import { runAppServerTurn } from "../lib/codex.mjs";
+import { importExternalAgentSession } from "../lib/codex-import.mjs";
 import { executeTaskRun, resolveEffectiveSandbox } from "../lib/job-runner.mjs";
+import { renderStoredJobResult, renderTaskResult } from "../lib/render.mjs";
 import { resetBwrapProbeCache } from "../lib/sandbox.mjs";
-import { createJobFiles } from "../lib/state.mjs";
+import { createJobFiles, listJobs, MAX_JOBS, saveState } from "../lib/state.mjs";
 import { createJobRecord } from "../lib/tracked-jobs.mjs";
-import { shutdownTouchedWorkspaces } from "../scripts/mcp-server.mjs";
+import { evaluatePreToolSession } from "../scripts/hooks/pre-tool-session.mjs";
+import { evaluateStopReviewGate } from "../scripts/hooks/stop-review-gate.mjs";
+import { createMcpServer, shutdownTouchedWorkspaces } from "../scripts/mcp-server.mjs";
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -156,5 +162,186 @@ test("resolveEffectiveSandbox reads config.toml fallback against workspace relat
 
     fs.writeFileSync(path.join(relHome, "config.toml"), 'sandbox_mode = "read-only"\n', "utf8");
     assert.throws(() => resolveEffectiveSandbox(ws, { write: false }), /bwrap sandboxing is unavailable/);
+  });
+});
+
+test("abort signal cancels stalled direct and broker initialization promptly and kills child", async (t) => {
+  const dir = makeTempDir("agy-r5-initabort-");
+  const binDir = path.join(dir, "bin");
+  const pdata = path.join(dir, "pdata");
+  const home = path.join(dir, "codex-home");
+  const pidFile = path.join(dir, "child.pid");
+  for (const d of [binDir, home]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "bwrap"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(binDir, "codex"),
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const a = process.argv.slice(2);
+if (a[0] === "--version") { console.log("codex-cli 0.99.0"); process.exit(0); }
+if (a[0] === "app-server" && a[1] === "--help") { console.log("ok"); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.stdin.resume();
+setTimeout(() => process.exit(0), 10000);
+`,
+    { mode: 0o755 }
+  );
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  await withEnv({ PLUGIN_DATA: pdata, PATH: `${binDir}:${process.env.PATH}`, CODEX_HOME: home }, async () => {
+    const ctrl1 = new AbortController();
+    const waitPid = (async () => {
+      for (let i = 0; i < 100 && !fs.existsSync(pidFile); i += 1) await new Promise((r) => setTimeout(r, 20));
+      ctrl1.abort(new Error("aborted direct init"));
+    })();
+    const t1 = Date.now();
+    await assert.rejects(() => CodexAppServerClient.connect(dir, { disableBroker: true, signal: ctrl1.signal }), /aborted direct init/);
+    await waitPid;
+    assert.ok(Date.now() - t1 < 2500);
+    const directPid = Number(fs.readFileSync(pidFile, "utf8"));
+    for (let i = 0; i < 40; i += 1) {
+      try { process.kill(directPid, 0); await new Promise((r) => setTimeout(r, 25)); } catch { break; }
+    }
+    assert.throws(() => process.kill(directPid, 0), { code: "ESRCH" });
+
+    const ctrl2 = new AbortController();
+    setTimeout(() => ctrl2.abort(new Error("aborted broker init")), 120);
+    const t2 = Date.now();
+    await assert.rejects(() => runAppServerTurn(dir, { prompt: "hi", sandbox: "read-only", signal: ctrl2.signal }), /aborted broker init/);
+    assert.ok(Date.now() - t2 < 1500);
+    await shutdownTouchedWorkspaces(new Set([fs.realpathSync.native(dir)]), { env: { ...process.env, CODEX_HOME: home } });
+  });
+});
+
+test("renderers preserve partial task errors and background sandboxWarning", () => {
+  const partial = renderTaskResult({ rawOutput: "partial answer", failureMessage: "turn interrupted", sandboxWarning: "bwrap disabled" });
+  assert.match(partial, /Note: bwrap disabled[\s\S]*partial answer[\s\S]*Error: turn interrupted/);
+  const bg = renderStoredJobResult({ id: "task-1", title: "Task", status: "completed" }, { result: { rawOutput: "bg ok", sandboxWarning: "Host blocks bwrap" } });
+  assert.match(bg, /^Note: Host blocks bwrap[\s\S]*bg ok/);
+});
+
+test("implicit MCP transfer fails closed without sessionId, source, or transcriptPath", async (t) => {
+  const dir = makeTempDir("agy-r5-xferguard-");
+  const pdata = path.join(dir, "pdata");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(evaluatePreToolSession({ conversationId: "", toolCall: { name: "mcp_codex_companion_transfer", args: {} } }).decision, "deny");
+  assert.equal(evaluatePreToolSession({ conversationId: "", toolCall: { name: "mcp_codex_companion_transfer", args: { source: "a.jsonl" } } }).decision, "allow");
+  assert.equal(evaluatePreToolSession({ conversationId: "", transcriptPath: "t.jsonl", toolCall: { name: "mcp_codex_companion_transfer", args: {} } }).decision, "allow");
+
+  await withEnv({ PLUGIN_DATA: pdata, AGY_CODEX_SESSION_ID: undefined, CODEX_COMPANION_SESSION_ID: undefined }, async () => {
+    const srv = createMcpServer({ actions: { transfer: async () => ({ rendered: "ok", payload: {}, exitStatus: 0 }) } });
+    const denied = await srv.handleMessage({ id: 1, method: "tools/call", params: { name: "transfer", arguments: { cwd: dir } } });
+    assert.equal(denied.result.isError, true);
+    assert.match(denied.result.content[0].text, /Missing conversation sessionId/);
+    const explicit = await srv.handleMessage({ id: 2, method: "tools/call", params: { name: "transfer", arguments: { cwd: dir, source: "a.jsonl" } } });
+    assert.equal(explicit.result.isError, false);
+  });
+});
+
+test("completed empty rescue output fails and saveState commits pruned index", async (t) => {
+  const dir = makeTempDir("agy-r5-empty-");
+  const binDir = path.join(dir, "bin");
+  const pdata = path.join(dir, "pdata");
+  const home = path.join(dir, "codex-home");
+  for (const d of [binDir, home]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "bwrap"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(binDir, "codex"),
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const a = process.argv.slice(2);
+if (a[0] === "--version") { console.log("codex-cli 0.99.0"); process.exit(0); }
+if (a[0] === "app-server" && a[1] === "--help") { console.log("ok"); process.exit(0); }
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (l) => {
+  const m = JSON.parse(l);
+  if (m.id == null) return;
+  if (m.method === "initialize") process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + "\\n");
+  else if (m.method === "thread/start") process.stdout.write(JSON.stringify({ id: m.id, result: { thread: { id: "th-e" }, sandbox: { type: "readOnly" } } }) + "\\n");
+  else if (m.method === "thread/name/set") process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + "\\n");
+  else if (m.method === "turn/start") {
+    process.stdout.write(JSON.stringify({ id: m.id, result: { turn: { id: "tu-e", status: "inProgress" } } }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: "th-e", turnId: "tu-e", item: {}, turn: { id: "tu-e", status: "completed" } } }) + "\\n");
+  }
+});
+`,
+    { mode: 0o755 }
+  );
+  t.after(() => {
+    resetBwrapProbeCache();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await withEnv({ PLUGIN_DATA: pdata, PATH: `${binDir}:${process.env.PATH}`, CODEX_HOME: home, AGY_CODEX_SANDBOX: "read-only" }, async () => {
+    resetBwrapProbeCache();
+    const realDir = fs.realpathSync.native(dir);
+    const out = await executeTaskRun({ cwd: realDir, prompt: "empty", write: false, brokerCodexHome: home });
+    assert.equal(out.exitStatus, 1);
+    assert.equal(out.payload.status, 1);
+    assert.match(out.payload.errorMessage, /did not return a final message/);
+    await shutdownTouchedWorkspaces(new Set([realDir]), { env: { ...process.env, CODEX_HOME: home } });
+
+    const jobs = Array.from({ length: MAX_JOBS + 2 }, (_, i) => ({ id: `j-${i}`, status: "completed", updatedAt: new Date(1_700_000_000_000 + i * 1000).toISOString() }));
+    saveState(realDir, { version: 1, config: { stopReviewGate: false, sandboxMode: "auto" }, jobs });
+    assert.equal(listJobs(realDir).length, MAX_JOBS);
+  });
+});
+
+test("stop-review-gate and Claude import align relative CODEX_HOME to workspaceRoot", async (t) => {
+  const dir = makeTempDir("agy-r5-hookimport-");
+  const ws = path.join(dir, "ws");
+  const relHome = path.join(ws, "rel-home");
+  const binDir = path.join(dir, "bin");
+  const pdata = path.join(dir, "pdata");
+  const claudeSrc = path.join(dir, "claude.jsonl");
+  const trPath = path.join(dir, "agy.jsonl");
+  for (const d of [relHome, binDir]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(trPath, [JSON.stringify({ type: "USER_INPUT", content: "<USER_REQUEST>edit</USER_REQUEST>" }), JSON.stringify({ type: "PLANNER_RESPONSE", content: "done", tool_calls: [{ name: "write_file", args: { path: "a.txt" } }] })].join("\n"));
+  fs.writeFileSync(claudeSrc, '{"type":"user"}\n');
+  fs.writeFileSync(
+    path.join(binDir, "codex"),
+    `#!/usr/bin/env node
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+const a = process.argv.slice(2);
+if (a[0] === "--version") { console.log("codex-cli 0.99.0"); process.exit(0); }
+if (a[0] === "app-server" && a[1] === "--help") { console.log("ok"); process.exit(0); }
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (l) => {
+  const m = JSON.parse(l);
+  if (m.id == null) return;
+  if (m.method === "initialize") process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + "\\n");
+  else if (m.method === "externalAgentConfig/import") {
+    const ledger = path.join(process.env.CODEX_HOME, "external_agent_session_imports.json");
+    fs.writeFileSync(ledger, JSON.stringify({ records: [{ source_path: fs.realpathSync(${JSON.stringify(claudeSrc)}), content_sha256: crypto.createHash("sha256").update(fs.readFileSync(${JSON.stringify(claudeSrc)})).digest("hex"), imported_thread_id: "th-imp-rel" }] }));
+    process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "externalAgentConfig/import/completed", params: {} }) + "\\n");
+  }
+});
+`,
+    { mode: 0o755 }
+  );
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  await withEnv({ PLUGIN_DATA: pdata, PATH: `${binDir}:${process.env.PATH}`, CODEX_HOME: "./rel-home" }, async () => {
+    let seenHome = null;
+    let spawnedHome = null;
+    const out = evaluateStopReviewGate(
+      { cwd: ws, terminationReason: "NO_TOOL_CALL", transcriptPath: trPath },
+      {
+        getConfigImpl: () => ({ stopReviewGate: true, sandboxMode: "auto" }),
+        getAvailabilityImpl: () => ({ available: true }),
+        resolveSandboxImpl: (opts) => { seenHome = opts.codexHome; return { sandbox: "read-only" }; },
+        spawnSyncImpl: (_cmd, _args, opts) => { spawnedHome = opts.env.CODEX_HOME; return { status: 0, stdout: JSON.stringify({ rawOutput: "ALLOW: ok" }), stderr: "" }; }
+      }
+    );
+    assert.deepEqual(out, {});
+    assert.equal(seenHome, fs.realpathSync.native(relHome));
+    assert.equal(spawnedHome, fs.realpathSync.native(relHome));
+
+    const imported = await importExternalAgentSession(ws, { sourcePath: claudeSrc });
+    assert.equal(imported.threadId, "th-imp-rel");
   });
 });

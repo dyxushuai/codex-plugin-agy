@@ -6,6 +6,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { resolveCodexHomeScope } from "../../lib/broker-lifecycle.mjs";
 import { getCodexAvailability } from "../../lib/codex.mjs";
 import { isMainModule } from "../../lib/fs.mjs";
 import { interpolateTemplate, loadPromptTemplate } from "../../lib/prompts.mjs";
@@ -148,11 +149,12 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
     };
   }
 
+  const { codexHome } = resolveCodexHomeScope(process.env, workspaceRoot);
   let sandboxPolicy;
   try {
     sandboxPolicy = options.resolveSandboxImpl
-      ? options.resolveSandboxImpl({ configured: config.sandboxMode, env: process.env, write: false })
-      : resolveSandboxPolicy({ configured: config.sandboxMode, env: process.env, write: false });
+      ? options.resolveSandboxImpl({ configured: config.sandboxMode, env: process.env, write: false, codexHome })
+      : resolveSandboxPolicy({ configured: config.sandboxMode, env: process.env, write: false, codexHome });
   } catch (error) {
     return {
       decision: "continue",
@@ -165,9 +167,11 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
     lastAssistantMessage: lastTurn.lastAssistantMessage
   });
   const companionScript = path.join(rootDir, "scripts", "codex-companion.mjs");
+  const hasExplicitHome = typeof process.env.CODEX_HOME === "string" && process.env.CODEX_HOME.length > 0;
   const childEnv = {
     ...process.env,
-    ...(input.conversationId ? { AGY_CODEX_SESSION_ID: input.conversationId } : {})
+    ...(input.conversationId ? { AGY_CODEX_SESSION_ID: input.conversationId } : {}),
+    ...(hasExplicitHome || fs.existsSync(codexHome) ? { CODEX_HOME: codexHome } : {})
   };
   const spawnImpl = options.spawnSyncImpl ?? spawnSync;
   const result = spawnImpl(
