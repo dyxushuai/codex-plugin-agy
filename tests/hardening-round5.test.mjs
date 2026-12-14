@@ -516,9 +516,9 @@ test("waitForSingleJobSnapshot pins resolved job.id and resolveStateRoot resolve
       createJobFiles(realWs, "pin-job-222", createJobRecord({ id: "pin-job-222", kind: "task", jobClass: "task", status: "running", workspaceRoot: realWs, workerPid: process.pid }));
       createJobFiles(realWs, job.id, { ...job, status: "completed", completedAt: new Date().toISOString() });
     }, 150);
-    const snap = await waitForSingleJobSnapshot(realWs, "pin-job", { pollIntervalMs: 100, timeoutMs: 3000 });
-    assert.equal(snap.job.id, "pin-job-111");
-    assert.equal(snap.job.status, "completed");
+    const out = await waitForSingleJobSnapshot(realWs, "pin-job", { pollIntervalMs: 100, timeoutMs: 3000 });
+    assert.equal(out.job.id, "pin-job-111");
+    assert.equal(out.job.status, "completed");
   });
 
   const relInput = path.relative(process.cwd(), path.join(dir, "rel-plugin-data"));
@@ -535,5 +535,42 @@ test("waitForSingleJobSnapshot pins resolved job.id and resolveStateRoot resolve
       }
     });
     assert.equal(spawnedEnv.PLUGIN_DATA, expectedAbs);
+  });
+});
+
+test("importExternalAgentSession drains completion notification when server exits immediately", async (t) => {
+  const dir = makeTempDir("agy-r5-impdrain-");
+  const binDir = path.join(dir, "bin");
+  const pdata = path.join(dir, "pdata");
+  const home = path.join(dir, "home");
+  const claudeSrc = path.join(dir, "claude.jsonl");
+  for (const d of [binDir, home]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(claudeSrc, '{"type":"user"}\n');
+  fs.writeFileSync(
+    path.join(binDir, "codex"),
+    `#!/usr/bin/env node
+const crypto = require("node:crypto"), fs = require("node:fs"), path = require("node:path"), readline = require("node:readline");
+const a = process.argv.slice(2);
+if (a[0] === "--version") { console.log("codex-cli 0.99.0"); process.exit(0); }
+if (a[0] === "app-server" && a[1] === "--help") { console.log("ok"); process.exit(0); }
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (l) => {
+  const m = JSON.parse(l);
+  if (m.id == null) return;
+  if (m.method === "initialize") process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + "\\n");
+  else if (m.method === "externalAgentConfig/import") {
+    const ledger = path.join(process.env.CODEX_HOME, "external_agent_session_imports.json");
+    fs.writeFileSync(ledger, JSON.stringify({ records: [{ source_path: fs.realpathSync(${JSON.stringify(claudeSrc)}), content_sha256: crypto.createHash("sha256").update(fs.readFileSync(${JSON.stringify(claudeSrc)})).digest("hex"), imported_thread_id: "th-imp-drain" }] }));
+    process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + "\\n" + JSON.stringify({ method: "externalAgentConfig/import/completed", params: {} }) + "\\n", () => process.exit(0));
+  }
+});
+`,
+    { mode: 0o755 }
+  );
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  await withEnv({ PLUGIN_DATA: pdata, PATH: `${binDir}:${process.env.PATH}`, CODEX_HOME: home }, async () => {
+    const imported = await importExternalAgentSession(dir, { sourcePath: claudeSrc, timeoutMs: 30000 });
+    assert.equal(imported.threadId, "th-imp-drain");
   });
 });
