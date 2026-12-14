@@ -136,6 +136,65 @@ test("executeCancelJob + runTrackedJob resolves cancel-vs-interrupted race as ca
     const stored3 = readJobFile(resolveJobFile(realWs, job3.id));
     assert.equal(stored3.status, "running");
     assert.equal(stored3.cancelRequestedAt, null);
+
+    // 4. Concurrent dual-cancel: Caller A failure only clears its own token, preserving Caller B intent
+    const job4 = createJobRecord({
+      id: "cancel-race-4",
+      kind: "task",
+      jobClass: "task",
+      status: "running",
+      executionMode: "background",
+      workspaceRoot: realWs,
+      threadId: "th-4",
+      turnId: "tu-4",
+      workerPid: process.pid
+    });
+    createJobFiles(realWs, job4.id, job4);
+    let releaseRunner4;
+    const runner4 = runTrackedJob(
+      job4,
+      () => new Promise((resolve) => { releaseRunner4 = resolve; }),
+      { executionMode: "background", alreadyClaimed: true }
+    );
+    let enteredB = false;
+    let notifyEnteredB;
+    const bReady = new Promise((r) => { notifyEnteredB = r; });
+    const cancelA = executeCancelJob({
+      cwd: realWs,
+      jobId: job4.id,
+      verifyWorkerFn: () => ({ verified: false, alive: false }),
+      terminateFn: () => {},
+      interruptFn: async () => {
+        await bReady;
+        return { attempted: true, interrupted: false, transport: "broker", detail: "caller A failed" };
+      }
+    });
+    const cancelB = (async () => {
+      for (let i = 0; i < 40; i += 1) {
+        const cur = readJobFile(resolveJobFile(realWs, job4.id));
+        if (Array.isArray(cur.cancelTokens) && cur.cancelTokens.length >= 1) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      return executeCancelJob({
+        cwd: realWs,
+        jobId: job4.id,
+        verifyWorkerFn: () => ({ verified: false, alive: false }),
+        terminateFn: () => {},
+        interruptFn: async () => {
+          enteredB = true;
+          notifyEnteredB();
+          await new Promise((r) => setTimeout(r, 40));
+          releaseRunner4({ exitStatus: 1, turnStatus: "interrupted", threadId: "th-4", turnId: "tu-4", payload: {}, rendered: "interrupted\n", summary: "interrupted" });
+          await runner4;
+          return { attempted: true, interrupted: true, transport: "broker" };
+        }
+      });
+    })();
+    await assert.rejects(() => cancelA, /caller A failed/);
+    const resB = await cancelB;
+    assert.equal(enteredB, true);
+    assert.equal(resB.payload.status, "cancelled");
+    assert.equal(readJobFile(resolveJobFile(realWs, job4.id)).status, "cancelled");
   });
 });
 
@@ -240,8 +299,8 @@ test("parseArgs rejects invalid inline boolean values and binaryAvailable enforc
   }
 
   const t0 = Date.now();
-  const res = binaryAvailable(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { timeout: 150 });
+  const res = binaryAvailable(process.execPath, ["-e", 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 10000);'], { timeout: 150 });
   assert.equal(res.available, false);
   assert.match(res.detail, /timed out/);
-  assert.ok(Date.now() - t0 < 1500);
+  assert.ok(Date.now() - t0 < 1000);
 });
