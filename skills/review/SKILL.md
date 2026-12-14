@@ -21,6 +21,7 @@ Run a Codex code review against local git changes using `mcp_codex_companion_rev
 2. If the user passed `--background`, run in the background (`background: true`) without asking.
 3. If neither `--wait` nor `--background` is present, estimate the change size first with `run_command`:
    - For working-tree or `auto` review, run `git status --short --untracked-files=all`, `git diff --shortstat --cached`, and `git diff --shortstat`.
+   - For `auto` review on a clean working tree (when those three commands are empty), also check `git diff --shortstat <base>...HEAD` (resolving `<base>` from `origin/HEAD`, `main`, or `master`) because `auto` falls back to a branch diff when the working tree is clean.
    - For `--base <ref>` or `--scope branch`, run `git diff --shortstat <base>...HEAD`.
    - Treat untracked files or directories as reviewable work even when `git diff --shortstat` is empty.
    - Only conclude there is nothing to review when the relevant scope is empty; when in doubt, run the review.

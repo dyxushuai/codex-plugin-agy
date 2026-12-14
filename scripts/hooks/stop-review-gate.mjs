@@ -11,7 +11,7 @@ import { getCodexAvailability } from "../../lib/codex.mjs";
 import { isMainModule } from "../../lib/fs.mjs";
 import { interpolateTemplate, loadPromptTemplate } from "../../lib/prompts.mjs";
 import { resolveSandboxPolicy } from "../../lib/sandbox.mjs";
-import { getConfig } from "../../lib/state.mjs";
+import { getConfig, resolveAbsoluteStateEnv } from "../../lib/state.mjs";
 import { extractLastAgyTurn } from "../../lib/transcript.mjs";
 import { resolveWorkspaceRoot } from "../../lib/workspace.mjs";
 
@@ -170,6 +170,7 @@ export function evaluateStopReviewGate(input = {}, options = {}) {
   const hasExplicitHome = typeof process.env.CODEX_HOME === "string" && process.env.CODEX_HOME.length > 0;
   const childEnv = {
     ...process.env,
+    ...resolveAbsoluteStateEnv(process.env),
     ...(input.conversationId ? { AGY_CODEX_SESSION_ID: input.conversationId } : {}),
     ...(hasExplicitHome || fs.existsSync(codexHome) ? { CODEX_HOME: codexHome } : {})
   };
